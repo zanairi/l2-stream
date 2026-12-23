@@ -3,6 +3,8 @@ use std::fmt;
 
 pub const PRICE_DECIMALS: u32 = 2; // Örn: "45062.70" -> 4_506_270 (1 tick = 0.01)
 pub const QTY_DECIMALS: u32 = 3;   // Örn: "5.914"    -> 5_914     (1 lot  = 0.001)
+pub const EXPECTED_EVENT_TYPE: &str = "depthUpdate";
+pub const EXPECTED_SYMBOL: &str = "BTCUSDT";
 
 #[derive(Debug, Deserialize)]
 pub struct RawDepthUpdate {
@@ -26,6 +28,12 @@ pub struct RawDepthUpdate {
     pub asks: Vec<[String; 2]>,
 }
 
+impl RawDepthUpdate {
+    pub fn has_expected_header(&self) -> bool {
+        self.event_type == EXPECTED_EVENT_TYPE && self.symbol == EXPECTED_SYMBOL
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PriceLevel {
     pub price: i64,
@@ -38,6 +46,7 @@ pub enum ParseFixedError {
     InvalidFormat,
     TooManyDecimals,
     Overflow,
+    NonPositivePrice,
 }
 
 impl fmt::Display for ParseFixedError {
@@ -47,6 +56,7 @@ impl fmt::Display for ParseFixedError {
             Self::InvalidFormat => write!(f, "Geçersiz sayı biçimi (negatif veya rakam dışı karakter)"),
             Self::TooManyDecimals => write!(f, "Beklenenden fazla ondalık basamak var"),
             Self::Overflow => write!(f, "Sayı i64 sınırını aştı (taşma)"),
+            Self::NonPositivePrice => write!(f, "Fiyat sıfır veya negatif olamaz"),
         }
     }
 }
@@ -58,22 +68,35 @@ pub fn parse_fixed_point(input: &str, decimals: u32) -> Result<i64, ParseFixedEr
         return Err(ParseFixedError::EmptyInput);
     }
 
-    let (int_part, frac_part) = match input.split_once('.') {
-        Some((i, f)) => (i, f),
+    let (int_part, raw_frac_part) = match input.split_once('.') {
+        Some((i, f)) => {
+            if f.is_empty() {
+                return Err(ParseFixedError::InvalidFormat);
+            }
+            (i, f)
+        }
         None => (input, ""),
     };
 
     if int_part.is_empty()
         || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        || !raw_frac_part.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(ParseFixedError::InvalidFormat);
     }
 
+    let dec_usize = decimals as usize;
+    let frac_part = if raw_frac_part.len() > dec_usize {
+        let (kept, extra) = raw_frac_part.split_at(dec_usize);
+        if !extra.bytes().all(|b| b == b'0') {
+            return Err(ParseFixedError::TooManyDecimals);
+        }
+        kept
+    } else {
+        raw_frac_part
+    };
+
     let frac_len = frac_part.len() as u32;
-    if frac_len > decimals {
-        return Err(ParseFixedError::TooManyDecimals);
-    }
 
     let int_val = int_part
         .parse::<i64>()
@@ -110,6 +133,9 @@ pub fn parse_level(
     qty_decimals: u32,
 ) -> Result<PriceLevel, ParseFixedError> {
     let price = parse_fixed_point(&raw[0], price_decimals)?;
+    if price <= 0 {
+        return Err(ParseFixedError::NonPositivePrice);
+    }
     let qty = parse_fixed_point(&raw[1], qty_decimals)?;
     Ok(PriceLevel { price, qty })
 }
@@ -159,6 +185,56 @@ mod tests {
         assert_eq!(packet.prev_final_update_id, 12512040262890);
         assert_eq!(packet.bids.len(), 1);
         assert_eq!(packet.asks.len(), 1);
+        assert!(packet.has_expected_header());
         Ok(())
+    }
+
+    #[test]
+    fn parse_fixed_point_dot_edges_and_trailing_zeros() {
+        assert_eq!(parse_fixed_point("123.", 2), Err(ParseFixedError::InvalidFormat));
+        assert_eq!(parse_fixed_point(".5", 2), Err(ParseFixedError::InvalidFormat));
+        assert_eq!(parse_fixed_point(".", 2), Err(ParseFixedError::InvalidFormat));
+        assert_eq!(parse_fixed_point("0.0000", 3), Ok(0));
+        assert_eq!(parse_fixed_point("45062.700000", 2), Ok(4_506_270));
+        assert_eq!(
+            parse_fixed_point("0.00001234", 3),
+            Err(ParseFixedError::TooManyDecimals)
+        );
+        assert_eq!(
+            parse_fixed_point("45062.701", 2),
+            Err(ParseFixedError::TooManyDecimals)
+        );
+    }
+
+    #[test]
+    fn parse_fixed_point_i64_max_fraction_addition_boundary() {
+        // i64::MAX = 9_223_372_036_854_775_807
+        assert_eq!(
+            parse_fixed_point("92233720368547758.07", 2),
+            Ok(i64::MAX)
+        );
+        assert_eq!(
+            parse_fixed_point("92233720368547758.08", 2),
+            Err(ParseFixedError::Overflow)
+        );
+    }
+
+    #[test]
+    fn parse_level_rejects_zero_price_but_allows_zero_qty() {
+        assert_eq!(
+            parse_level(&["0.00".to_string(), "1.000".to_string()], 2, 3),
+            Err(ParseFixedError::NonPositivePrice)
+        );
+        assert_eq!(
+            parse_level(&["0".to_string(), "0".to_string()], 2, 3),
+            Err(ParseFixedError::NonPositivePrice)
+        );
+        assert_eq!(
+            parse_level(&["45000.00".to_string(), "0.0000".to_string()], 2, 3),
+            Ok(PriceLevel {
+                price: 4_500_000,
+                qty: 0,
+            })
+        );
     }
 }

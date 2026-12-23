@@ -16,6 +16,12 @@ use sync::{DepthSnapshot, OrderBookSyncer, SyncState};
 const WS_URL: &str = "wss://fstream.binance.com/ws/btcusdt@depth@100ms";
 const SNAPSHOT_URL: &str = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000";
 const MAX_BACKOFF_SECS: u64 = 30;
+const MIN_STABLE_SYNC_SECS: u64 = 45;
+const WS_READ_TIMEOUT_SECS: u64 = 15;
+const WS_PONG_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_429_WAIT_SECS: u64 = 60;
+const DEFAULT_418_WAIT_SECS: u64 = 120;
+const MAX_RETRY_AFTER_SECS: u64 = 300;
 const IMBALANCE_DEPTH: usize = 5;
 
 fn format_fixed(value: i64, decimals: u32) -> String {
@@ -75,23 +81,56 @@ fn print_metrics_summary(
     );
 }
 
-async fn fetch_snapshot(client: reqwest::Client) -> Result<DepthSnapshot, String> {
-    let resp = client
-        .get(SNAPSHOT_URL)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP istek hatası: {e}"))?;
+struct SnapshotError {
+    message: String,
+    retry_after_secs: Option<u64>,
+}
+
+fn rate_limit_wait_secs(status_code: u16, retry_after_header: Option<&str>) -> Option<u64> {
+    let default_wait = match status_code {
+        429 => DEFAULT_429_WAIT_SECS,
+        418 => DEFAULT_418_WAIT_SECS,
+        _ => return None,
+    };
+    let parsed = retry_after_header
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0);
+    Some(parsed.unwrap_or(default_wait).min(MAX_RETRY_AFTER_SECS))
+}
+
+async fn fetch_snapshot(client: reqwest::Client) -> Result<DepthSnapshot, SnapshotError> {
+    let resp = client.get(SNAPSHOT_URL).send().await.map_err(|e| SnapshotError {
+        message: format!("HTTP istek hatası: {e}"),
+        retry_after_secs: None,
+    })?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("HTTP hata kodu: {status}"));
+        let retry_header = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok());
+        let retry_after_secs = rate_limit_wait_secs(status.as_u16(), retry_header);
+        let message = match (status.as_u16(), retry_after_secs) {
+            (418, Some(wait)) => format!("HTTP 418 IP geçici yasağı (bekleme={wait}s)"),
+            (429, Some(wait)) => format!("HTTP 429 Rate Limit aşıldı (bekleme={wait}s)"),
+            _ => format!("HTTP hata kodu: {status}"),
+        };
+        return Err(SnapshotError {
+            message,
+            retry_after_secs,
+        });
     }
     resp.json::<DepthSnapshot>()
         .await
-        .map_err(|e| format!("Snapshot JSON ayrıştırma hatası: {e}"))
+        .map_err(|e| SnapshotError {
+            message: format!("Snapshot JSON ayrıştırma hatası: {e}"),
+            retry_after_secs: None,
+        })
 }
 
 struct SessionOutcome {
-    synced_once: bool,
+    stable_sync: bool,
+    retry_after_secs: Option<u64>,
     reason: String,
 }
 
@@ -110,13 +149,15 @@ async fn run_session(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             return SessionOutcome {
-                synced_once: false,
+                stable_sync: false,
+                retry_after_secs: None,
                 reason: format!("WebSocket bağlantı hatası: {e}"),
             };
         }
         Err(_) => {
             return SessionOutcome {
-                synced_once: false,
+                stable_sync: false,
+                retry_after_secs: None,
                 reason: "WebSocket 10 saniye zaman aşımına uğradı".to_string(),
             };
         }
@@ -128,15 +169,35 @@ async fn run_session(
     );
 
     let (mut write, mut read) = ws_stream.split();
-    let mut snapshot_task: Option<tokio::task::JoinHandle<Result<DepthSnapshot, String>>> = None;
+    let mut snapshot_task: Option<tokio::task::JoinHandle<Result<DepthSnapshot, SnapshotError>>> =
+        None;
     let mut snapshot_started = false;
-    let mut synced_once = false;
+    let mut synced_since: Option<Instant> = None;
+
+    let is_stable = |since: Option<Instant>| {
+        since.is_some_and(|t| t.elapsed() >= Duration::from_secs(MIN_STABLE_SYNC_SECS))
+    };
 
     let mut print_ticker = tokio::time::interval(Duration::from_secs(1));
     print_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let read_watchdog = tokio::time::sleep(Duration::from_secs(WS_READ_TIMEOUT_SECS));
+    tokio::pin!(read_watchdog);
+
     loop {
         tokio::select! {
+            () = &mut read_watchdog => {
+                if let Some(h) = snapshot_task.take() {
+                    h.abort();
+                }
+                return SessionOutcome {
+                    stable_sync: is_stable(synced_since),
+                    retry_after_secs: None,
+                    reason: format!(
+                        "WebSocket {WS_READ_TIMEOUT_SECS} saniye hareketsiz kaldı (okuma zaman aşımı)"
+                    ),
+                };
+            }
             snap_res = async {
                 match snapshot_task.as_mut() {
                     Some(handle) => handle.await,
@@ -150,7 +211,7 @@ async fn run_session(
                         match syncer.apply_snapshot(&snapshot) {
                             SyncState::Synced { last_u } => {
                                 let active_u = *last_u;
-                                synced_once = true;
+                                synced_since = Some(Instant::now());
                                 ofi.reset();
                                 ofi.update(syncer.book());
                                 println!("[SYNCED] Snapshot bağlandı (snapshot lastUpdateId={snap_id}, aktif u={active_u})");
@@ -160,22 +221,25 @@ async fn run_session(
                             }
                             SyncState::NeedsResync(reason) => {
                                 return SessionOutcome {
-                                    synced_once,
+                                    stable_sync: is_stable(synced_since),
+                                    retry_after_secs: None,
                                     reason: format!("Snapshot senkronizasyonu başarısız: {reason}"),
                                 };
                             }
                             SyncState::Buffering => {}
                         }
                     }
-                    Ok(Err(e)) => {
+                    Ok(Err(err)) => {
                         return SessionOutcome {
-                            synced_once,
-                            reason: format!("REST snapshot alınamadı: {e}"),
+                            stable_sync: is_stable(synced_since),
+                            retry_after_secs: err.retry_after_secs,
+                            reason: format!("REST snapshot alınamadı: {}", err.message),
                         };
                     }
                     Err(e) => {
                         return SessionOutcome {
-                            synced_once,
+                            stable_sync: is_stable(synced_since),
+                            retry_after_secs: None,
                             reason: format!("Snapshot görevi tamamlanamadı: {e}"),
                         };
                     }
@@ -188,68 +252,114 @@ async fn run_session(
             }
             maybe_msg = read.next() => {
                 match maybe_msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let start = Instant::now();
-                        let raw: RawDepthUpdate = match serde_json::from_str(text.as_str()) {
-                            Ok(packet) => packet,
-                            Err(e) => {
-                                if let Some(h) = snapshot_task.take() { h.abort(); }
-                                return SessionOutcome {
-                                    synced_once,
-                                    reason: format!("Bozuk WebSocket JSON paketi: {e}"),
+                    Some(Ok(msg)) => {
+                        read_watchdog
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(WS_READ_TIMEOUT_SECS));
+                        match msg {
+                            Message::Text(text) => {
+                                let start = Instant::now();
+                                let raw: RawDepthUpdate = match serde_json::from_str(text.as_str()) {
+                                    Ok(packet) => packet,
+                                    Err(e) => {
+                                        if let Some(h) = snapshot_task.take() { h.abort(); }
+                                        return SessionOutcome {
+                                            stable_sync: is_stable(synced_since),
+                                            retry_after_secs: None,
+                                            reason: format!("Bozuk WebSocket JSON paketi: {e}"),
+                                        };
+                                    }
                                 };
-                            }
-                        };
 
-                        let was_synced = matches!(syncer.state(), SyncState::Synced { .. });
-                        match syncer.on_delta(raw) {
-                            SyncState::Synced { last_u } => {
-                                let active_u = *last_u;
-                                if !was_synced {
-                                    synced_once = true;
-                                    ofi.reset();
-                                    ofi.update(syncer.book());
-                                    println!("[SYNCED] Köprü paketi yakalandı! (aktif u={active_u})");
-                                } else {
-                                    ofi.update(syncer.book());
-                                    let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                                    latency.record(elapsed_us);
+                                let was_synced = matches!(syncer.state(), SyncState::Synced { .. });
+                                match syncer.on_delta(raw) {
+                                    SyncState::Synced { last_u } => {
+                                        let active_u = *last_u;
+                                        if !was_synced {
+                                            synced_since = Some(Instant::now());
+                                            ofi.reset();
+                                            ofi.update(syncer.book());
+                                            println!("[SYNCED] Köprü paketi yakalandı! (aktif u={active_u})");
+                                        } else {
+                                            ofi.update(syncer.book());
+                                            let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                                            latency.record(elapsed_us);
+                                        }
+                                    }
+                                    SyncState::NeedsResync(reason) => {
+                                        let msg = format!("Durum makinesi Resync tetikledi: {reason}");
+                                        if let Some(h) = snapshot_task.take() { h.abort(); }
+                                        return SessionOutcome {
+                                            stable_sync: is_stable(synced_since),
+                                            retry_after_secs: None,
+                                            reason: msg,
+                                        };
+                                    }
+                                    _ => {}
+                                }
+
+                                if !snapshot_started && syncer.buffer_len() >= 2 {
+                                    snapshot_started = true;
+                                    println!("[BUFFERING] {} delta tamponda; REST snapshot çekiliyor...", syncer.buffer_len());
+                                    let http_client = client.clone();
+                                    snapshot_task = Some(tokio::spawn(async move { fetch_snapshot(http_client).await }));
                                 }
                             }
-                            SyncState::NeedsResync(reason) => {
-                                let msg = format!("Durum makinesi Resync tetikledi: {reason}");
+                            Message::Ping(payload) => {
+                                match timeout(
+                                    Duration::from_secs(WS_PONG_TIMEOUT_SECS),
+                                    write.send(Message::Pong(payload)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        if let Some(h) = snapshot_task.take() { h.abort(); }
+                                        return SessionOutcome {
+                                            stable_sync: is_stable(synced_since),
+                                            retry_after_secs: None,
+                                            reason: format!("Pong gönderilemedi: {e}"),
+                                        };
+                                    }
+                                    Err(_) => {
+                                        if let Some(h) = snapshot_task.take() { h.abort(); }
+                                        return SessionOutcome {
+                                            stable_sync: is_stable(synced_since),
+                                            retry_after_secs: None,
+                                            reason: format!(
+                                                "Pong gönderimi {WS_PONG_TIMEOUT_SECS} saniye zaman aşımına uğradı"
+                                            ),
+                                        };
+                                    }
+                                }
+                            }
+                            Message::Close(frame) => {
                                 if let Some(h) = snapshot_task.take() { h.abort(); }
-                                return SessionOutcome { synced_once, reason: msg };
+                                return SessionOutcome {
+                                    stable_sync: is_stable(synced_since),
+                                    retry_after_secs: None,
+                                    reason: format!("Borsa bağlantıyı kapattı: {frame:?}"),
+                                };
                             }
                             _ => {}
                         }
-
-                        if !snapshot_started && syncer.buffer_len() >= 2 {
-                            snapshot_started = true;
-                            println!("[BUFFERING] {} delta tamponda; REST snapshot çekiliyor...", syncer.buffer_len());
-                            let http_client = client.clone();
-                            snapshot_task = Some(tokio::spawn(async move { fetch_snapshot(http_client).await }));
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if let Err(e) = write.send(Message::Pong(payload)).await {
-                            if let Some(h) = snapshot_task.take() { h.abort(); }
-                            return SessionOutcome { synced_once, reason: format!("Pong gönderilemedi: {e}") };
-                        }
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        if let Some(h) = snapshot_task.take() { h.abort(); }
-                        return SessionOutcome { synced_once, reason: format!("Borsa bağlantıyı kapattı: {frame:?}") };
                     }
                     Some(Err(e)) => {
                         if let Some(h) = snapshot_task.take() { h.abort(); }
-                        return SessionOutcome { synced_once, reason: format!("WebSocket okuma hatası: {e}") };
+                        return SessionOutcome {
+                            stable_sync: is_stable(synced_since),
+                            retry_after_secs: None,
+                            reason: format!("WebSocket okuma hatası: {e}"),
+                        };
                     }
                     None => {
                         if let Some(h) = snapshot_task.take() { h.abort(); }
-                        return SessionOutcome { synced_once, reason: "WebSocket akışı sonlandı".to_string() };
+                        return SessionOutcome {
+                            stable_sync: is_stable(synced_since),
+                            retry_after_secs: None,
+                            reason: "WebSocket akışı sonlandı".to_string(),
+                        };
                     }
-                    _ => {}
                 }
             }
         }
@@ -280,11 +390,41 @@ async fn main() {
 
     loop {
         let outcome = run_session(&http_client, &mut syncer, &mut ofi, &mut latency).await;
-        if outcome.synced_once {
+        if outcome.stable_sync {
             backoff_secs = 1;
         }
-        eprintln!("[RESYNC] {} | {} saniye beklenip yeniden başlanacak...\n", outcome.reason, backoff_secs);
-        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        let wait_secs = match outcome.retry_after_secs {
+            Some(ra) => ra.max(backoff_secs),
+            None => backoff_secs,
+        };
+        eprintln!(
+            "[RESYNC] {} | {} saniye beklenip yeniden başlanacak...\n",
+            outcome.reason, wait_secs
+        );
+        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
         backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_wait_respects_and_clamps_retry_after() {
+        assert_eq!(rate_limit_wait_secs(500, Some("30")), None);
+        assert_eq!(rate_limit_wait_secs(429, Some("45")), Some(45));
+        assert_eq!(
+            rate_limit_wait_secs(429, None),
+            Some(DEFAULT_429_WAIT_SECS)
+        );
+        assert_eq!(
+            rate_limit_wait_secs(418, Some("0")),
+            Some(DEFAULT_418_WAIT_SECS)
+        );
+        assert_eq!(
+            rate_limit_wait_secs(418, Some("9999")),
+            Some(MAX_RETRY_AFTER_SECS)
+        );
     }
 }

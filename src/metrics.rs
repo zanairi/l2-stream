@@ -307,4 +307,29 @@ mod tests {
         let mid = mid_price(&book, 2);
         assert!(matches!(mid, Some(v) if (v - 45_014.85).abs() < 1e-9));
     }
+
+    #[test]
+    fn ofi_simultaneous_bbo_shift_and_nonzero_window_sum() {
+        let mut book = OrderBook::new();
+        let mut tracker = OfiTracker::new();
+
+        book.update_bid(1_000, 100);
+        book.update_ask(1_010, 100);
+        assert_eq!(tracker.update(&book), None);
+
+        // Tek adımda hem best_bid iyileşir (+60) hem best_ask daralır (ask_flow=+25) -> OFI = 60 - 25 = +35
+        book.update_bid(1_002, 60);
+        book.update_ask(1_008, 25);
+        assert_eq!(tracker.update(&book), Some(35));
+
+        // Tek adımda best_bid miktarı artar (+30) ve best_ask tükenip yukarı kayar (ask_flow=-25) -> OFI = 30 - (-25) = +55
+        book.update_bid(1_002, 90);
+        book.update_ask(1_008, 0);
+        assert_eq!(tracker.update(&book), Some(55));
+        assert_eq!(tracker.last_ofi(), Some(55));
+
+        // Pencere toplamı sıfırdan farklı birikmeli (35 + 55 = 90) ve okunduktan sonra sıfırlanmalı
+        assert_eq!(tracker.take_window_sum(), 90);
+        assert_eq!(tracker.take_window_sum(), 0);
+    }
 }
