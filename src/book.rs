@@ -32,7 +32,6 @@ impl OrderBook {
     }
 
     pub fn apply_raw_update(&mut self, update: &RawDepthUpdate) -> Result<(), ParseFixedError> {
-        // Önce tüm satırları ayrıştır; bozuk bir satır varsa defter yarım güncellenmesin.
         let mut parsed_bids = Vec::with_capacity(update.bids.len());
         for raw in &update.bids {
             parsed_bids.push(parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS)?);
@@ -62,6 +61,22 @@ impl OrderBook {
     pub fn best_ask(&self) -> Option<PriceLevel> {
         self.asks
             .first_key_value()
+            .map(|(&price, &qty)| PriceLevel { price, qty })
+    }
+
+    // BTreeMap küçükten büyüğe sıralı olduğu için en iyi alışlar mutlaka tersten (.rev()) okunur.
+    pub fn top_bids(&self, depth: usize) -> impl Iterator<Item = PriceLevel> + '_ {
+        self.bids
+            .iter()
+            .rev()
+            .take(depth)
+            .map(|(&price, &qty)| PriceLevel { price, qty })
+    }
+
+    pub fn top_asks(&self, depth: usize) -> impl Iterator<Item = PriceLevel> + '_ {
+        self.asks
+            .iter()
+            .take(depth)
             .map(|(&price, &qty)| PriceLevel { price, qty })
     }
 
@@ -110,9 +125,8 @@ mod tests {
             book.best_ask(),
             Some(PriceLevel { price: 4_506_270, qty: 5_914 })
         );
-        assert_eq!(book.spread(), Some(10)); // 0.10 USDT
+        assert_eq!(book.spread(), Some(10));
 
-        // Mevcut seviyeyi yeni toplam miktarla güncelle (ekleme değil, üzerine yazma)
         book.update_ask(4_506_270, 5_967);
         assert_eq!(
             book.best_ask(),
@@ -129,16 +143,14 @@ mod tests {
         book.update_ask(4_506_270, 5_914);
         book.update_ask(4_506_300, 13);
 
-        // En iyi satışı 0 miktarla sil -> bir sonraki kademe (45063.00) öne çıkmalı
         book.update_ask(4_506_270, 0);
         assert_eq!(
             book.best_ask(),
             Some(PriceLevel { price: 4_506_300, qty: 13 })
         );
         assert_eq!(book.ask_depth(), 1);
-        assert_eq!(book.spread(), Some(40)); // 0.40 USDT
+        assert_eq!(book.spread(), Some(40));
 
-        // En iyi alışı 0 miktarla sil -> bir alttaki kademe (45062.50) öne çıkmalı
         book.update_bid(4_506_260, 0);
         assert_eq!(
             book.best_bid(),
@@ -166,7 +178,6 @@ mod tests {
 
         let res = book.apply_raw_update(&bad_packet);
         assert_eq!(res, Err(ParseFixedError::InvalidFormat));
-        // Bozuk paket yüzünden alış tarafındaki 1_000 miktarı bozulmamış olmalı
         assert_eq!(
             book.best_bid(),
             Some(PriceLevel { price: 4_506_260, qty: 1_000 })
