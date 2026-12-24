@@ -1,0 +1,19 @@
+services:
+  l2-stream:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: l2-stream
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    mem_limit: 512m
+    environment:
+      L2_DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
