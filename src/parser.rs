@@ -183,9 +183,19 @@ mod tests {
         assert_eq!(packet.event_type, "depthUpdate");
         assert_eq!(packet.final_update_id, 12512040272711);
         assert_eq!(packet.prev_final_update_id, 12512040262890);
-        assert_eq!(packet.bids.len(), 1);
-        assert_eq!(packet.asks.len(), 1);
+        assert_eq!(packet.first_update_id, 12512040262981);
+        assert_eq!(packet.event_time, 1797905079229);
+        assert_eq!(packet.transaction_time, 1797905079227);
+        // Uzunluk yetmez: "b" ve "a" yer değiştirse de iki taraf birer satır kalır.
+        assert_eq!(packet.bids, [["45062.60", "3.513"]]);
+        assert_eq!(packet.asks, [["45062.70", "5.914"]]);
         assert!(packet.has_expected_header());
+
+        let wrong_event = RawDepthUpdate {
+            event_type: "bookTicker".to_string(),
+            ..packet
+        };
+        assert!(!wrong_event.has_expected_header());
         Ok(())
     }
 

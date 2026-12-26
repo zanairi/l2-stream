@@ -1,22 +1,29 @@
+// println!/eprintln! kapalı pipe veya dolu diskte panikler; bunun yerine log_out/log_err kullanılır.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod book;
 mod metrics;
 mod parser;
 mod storage;
 mod sync;
 
+use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::{timeout, Interval};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error as WsError, Message},
+};
 
 use metrics::{depth_imbalance, mid_price, LatencyTracker, OfiTracker};
 use parser::{RawDepthUpdate, PRICE_DECIMALS, QTY_DECIMALS};
 use storage::{BookRecord, RecordMeta, StorageConfig, StorageHandle, StorageTelemetry};
 use sync::{DepthSnapshot, OrderBookSyncer, SyncState};
 
-const WS_URL: &str = "wss://fstream.binance.com/ws/btcusdt@depth@100ms";
+const WS_URL: &str = "wss://fstream.binance.com/public/ws/btcusdt@depth@100ms";
 const SNAPSHOT_URL: &str = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000";
 const MAX_BACKOFF_SECS: u64 = 30;
 const MIN_STABLE_SYNC_SECS: u64 = 45;
@@ -24,9 +31,20 @@ const WS_READ_TIMEOUT_SECS: u64 = 15;
 const WS_PONG_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_429_WAIT_SECS: u64 = 60;
 const DEFAULT_418_WAIT_SECS: u64 = 120;
-const MAX_RETRY_AFTER_SECS: u64 = 300;
+const MAX_429_WAIT_SECS: u64 = 300;
+// Binance IP yasakları 2 dakikadan 3 güne kadar uzar; yasak bitmeden istek atmak yasağı uzatabilir.
+const MAX_418_WAIT_SECS: u64 = 3 * 24 * 60 * 60;
 const IMBALANCE_DEPTH: usize = 5;
 const HEALTH_LOG_INTERVAL_SECS: u64 = 60;
+
+// Log yazılamaması motoru durdurmamalı; yazma hatası bilinçli olarak yok sayılır.
+fn log_out(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn log_err(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
 
 fn format_fixed(value: i64, decimals: u32) -> String {
     let sign = if value < 0 { "-" } else { "" };
@@ -96,10 +114,10 @@ fn print_metrics_summary(
         Some(s) => format!("{}/{}/{}µs", s.p50_us, s.p95_us, s.p99_us),
         None => "-/-/-µs".to_string(),
     };
-    println!(
+    log_out(format_args!(
         "[SYNCED] Mid: {mid_str:<9} | Spr: {spread_str:<5} | Imb(5): {imb_str:<6} | OFI(1s/son): {ofi_win} / {ofi_last} | p50/95/99: {lat_str:<14} | Pkt: {}",
         latency.total_recorded()
-    );
+    ));
 }
 
 fn print_health_telemetry(
@@ -126,9 +144,9 @@ fn print_health_telemetry(
     } else {
         "[HEALTH]"
     };
-    println!(
+    log_out(format_args!(
         "{tag} uptime_s={uptime_s} resync_epoch={resync_epoch} processed_msgs={processed_msgs} written_rows={written_rows} dropped_records={dropped_records} p50/p95/p99_us={p50}/{p95}/{p99} active_file={active_file}"
-    );
+    ));
 }
 
 fn spawn_shutdown_listener() -> watch::Receiver<bool> {
@@ -141,26 +159,26 @@ fn spawn_shutdown_listener() -> watch::Receiver<bool> {
                 Ok(mut sigterm) => {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
-                            println!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor...");
+                            log_out(format_args!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."));
                         }
                         _ = sigterm.recv() => {
-                            println!("\n[SHUTDOWN] SIGTERM alındı; güvenli kapanış başlatılıyor...");
+                            log_out(format_args!("\n[SHUTDOWN] SIGTERM alındı; güvenli kapanış başlatılıyor..."));
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!(
+                    log_err(format_args!(
                         "[WARN] SIGTERM dinleyicisi kurulamadı ({e}); yalnızca SIGINT dinleniyor."
-                    );
+                    ));
                     let _ = tokio::signal::ctrl_c().await;
-                    println!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor...");
+                    log_out(format_args!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."));
                 }
             }
         }
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
-            println!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor...");
+            log_out(format_args!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."));
         }
         let _ = tx.send(true);
     });
@@ -184,29 +202,30 @@ struct SnapshotError {
 }
 
 fn rate_limit_wait_secs(status_code: u16, retry_after_header: Option<&str>) -> Option<u64> {
-    let default_wait = match status_code {
-        429 => DEFAULT_429_WAIT_SECS,
-        418 => DEFAULT_418_WAIT_SECS,
+    let (default_wait, max_wait) = match status_code {
+        429 => (DEFAULT_429_WAIT_SECS, MAX_429_WAIT_SECS),
+        418 => (DEFAULT_418_WAIT_SECS, MAX_418_WAIT_SECS),
         _ => return None,
     };
     let parsed = retry_after_header
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&secs| secs > 0);
-    Some(parsed.unwrap_or(default_wait).min(MAX_RETRY_AFTER_SECS))
+    Some(parsed.unwrap_or(default_wait).min(max_wait))
 }
 
-async fn fetch_snapshot(client: reqwest::Client) -> Result<DepthSnapshot, SnapshotError> {
-    let resp = client.get(SNAPSHOT_URL).send().await.map_err(|e| SnapshotError {
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    headers.get("retry-after").and_then(|v| v.to_str().ok())
+}
+
+async fn fetch_snapshot(client: reqwest::Client, url: String) -> Result<DepthSnapshot, SnapshotError> {
+    let resp = client.get(url).send().await.map_err(|e| SnapshotError {
         message: format!("HTTP istek hatası: {e}"),
         retry_after_secs: None,
     })?;
     let status = resp.status();
     if !status.is_success() {
-        let retry_header = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok());
-        let retry_after_secs = rate_limit_wait_secs(status.as_u16(), retry_header);
+        let retry_after_secs =
+            rate_limit_wait_secs(status.as_u16(), retry_after_header(resp.headers()));
         let message = match (status.as_u16(), retry_after_secs) {
             (418, Some(wait)) => format!("HTTP 418 IP geçici yasağı (bekleme={wait}s)"),
             (429, Some(wait)) => format!("HTTP 429 Rate Limit aşıldı (bekleme={wait}s)"),
@@ -236,7 +255,30 @@ struct SessionOutcome {
     reason: String,
 }
 
+// Kararlı süre son depth paketine kadar ölçülür; watchdog'un beklediği sessizlik sayılmaz.
+fn is_stable_sync(
+    synced_since: Option<Instant>,
+    last_depth_at: Option<Instant>,
+    min_stable_sync: Duration,
+) -> bool {
+    match (synced_since, last_depth_at) {
+        (Some(since), Some(last)) => last.saturating_duration_since(since) >= min_stable_sync,
+        _ => false,
+    }
+}
+
+/// `(şimdi beklenecek süre, sonraki backoff)` döner.
+fn plan_backoff(backoff_secs: u64, outcome: &SessionOutcome) -> (u64, u64) {
+    let base = if outcome.stable_sync { 1 } else { backoff_secs };
+    let wait = outcome.retry_after_secs.map_or(base, |ra| ra.max(base));
+    (wait, (base * 2).min(MAX_BACKOFF_SECS))
+}
+
 struct RuntimeContext<'a> {
+    ws_url: &'a str,
+    snapshot_url: &'a str,
+    read_timeout: Duration,
+    min_stable_sync: Duration,
     started_at: Instant,
     resync_epoch: u64,
     processed_msgs: &'a mut u64,
@@ -254,24 +296,32 @@ async fn run_session(
 ) -> SessionControl {
     syncer.reset();
     ofi.reset();
-    println!(
-        "[BUFFERING] (epoch={}) WebSocket bağlantısı açılıyor: {WS_URL}",
-        ctx.resync_epoch
-    );
+    log_out(format_args!(
+        "[BUFFERING] (epoch={}) WebSocket bağlantısı açılıyor: {}",
+        ctx.resync_epoch, ctx.ws_url
+    ));
 
     let connect_result = tokio::select! {
         () = wait_for_shutdown(ctx.shutdown_rx) => {
             return SessionControl::Shutdown;
         }
-        res = timeout(Duration::from_secs(10), connect_async(WS_URL)) => res,
+        res = timeout(Duration::from_secs(10), connect_async(ctx.ws_url)) => res,
     };
 
     let (ws_stream, response) = match connect_result {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
+            // Borsa el sıkışmayı 429/418 ile reddederse REST'teki bekleme kuralı geçerlidir.
+            let retry_after_secs = match &e {
+                WsError::Http(resp) => rate_limit_wait_secs(
+                    resp.status().as_u16(),
+                    retry_after_header(resp.headers()),
+                ),
+                _ => None,
+            };
             return SessionControl::Resync(SessionOutcome {
                 stable_sync: false,
-                retry_after_secs: None,
+                retry_after_secs,
                 reason: format!("WebSocket bağlantı hatası: {e}"),
             });
         }
@@ -284,25 +334,22 @@ async fn run_session(
         }
     };
 
-    println!(
+    log_out(format_args!(
         "[BUFFERING] WebSocket açık (HTTP {}). İlk deltalar tamponlanıyor...",
         response.status()
-    );
+    ));
 
     let (mut write, mut read) = ws_stream.split();
     let mut snapshot_task: Option<tokio::task::JoinHandle<Result<DepthSnapshot, SnapshotError>>> =
         None;
     let mut snapshot_started = false;
     let mut synced_since: Option<Instant> = None;
-
-    let is_stable = |since: Option<Instant>| {
-        since.is_some_and(|t| t.elapsed() >= Duration::from_secs(MIN_STABLE_SYNC_SECS))
-    };
+    let mut last_depth_at: Option<Instant> = None;
 
     let mut print_ticker = tokio::time::interval(Duration::from_secs(1));
     print_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let read_watchdog = tokio::time::sleep(Duration::from_secs(WS_READ_TIMEOUT_SECS));
+    let read_watchdog = tokio::time::sleep(ctx.read_timeout);
     tokio::pin!(read_watchdog);
 
     loop {
@@ -319,10 +366,11 @@ async fn run_session(
                     h.abort();
                 }
                 return SessionControl::Resync(SessionOutcome {
-                    stable_sync: is_stable(synced_since),
+                    stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                     retry_after_secs: None,
                     reason: format!(
-                        "WebSocket {WS_READ_TIMEOUT_SECS} saniye hareketsiz kaldı (okuma zaman aşımı)"
+                        "{:?} boyunca depth paketi gelmedi (okuma zaman aşımı)",
+                        ctx.read_timeout
                     ),
                 });
             }
@@ -351,14 +399,14 @@ async fn run_session(
                                 synced_since = Some(Instant::now());
                                 ofi.reset();
                                 ofi.update(syncer.book());
-                                println!("[SYNCED] Snapshot bağlandı (snapshot lastUpdateId={snap_id}, aktif u={active_u})");
+                                log_out(format_args!("[SYNCED] Snapshot bağlandı (snapshot lastUpdateId={snap_id}, aktif u={active_u})"));
                             }
                             SyncState::AwaitingBridge { snapshot_id } => {
-                                println!("[AWAITING_BRIDGE] Snapshot daha yeni geldi (lastUpdateId={snapshot_id}); köprü paketi bekleniyor...");
+                                log_out(format_args!("[AWAITING_BRIDGE] Snapshot daha yeni geldi (lastUpdateId={snapshot_id}); köprü paketi bekleniyor..."));
                             }
                             SyncState::NeedsResync(reason) => {
                                 return SessionControl::Resync(SessionOutcome {
-                                    stable_sync: is_stable(synced_since),
+                                    stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                     retry_after_secs: None,
                                     reason: format!("Snapshot senkronizasyonu başarısız: {reason}"),
                                 });
@@ -368,14 +416,14 @@ async fn run_session(
                     }
                     Ok(Err(err)) => {
                         return SessionControl::Resync(SessionOutcome {
-                            stable_sync: is_stable(synced_since),
+                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                             retry_after_secs: err.retry_after_secs,
                             reason: format!("REST snapshot alınamadı: {}", err.message),
                         });
                     }
                     Err(e) => {
                         return SessionControl::Resync(SessionOutcome {
-                            stable_sync: is_stable(synced_since),
+                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                             retry_after_secs: None,
                             reason: format!("Snapshot görevi tamamlanamadı: {e}"),
                         });
@@ -391,11 +439,14 @@ async fn run_session(
             maybe_msg = read.next() => {
                 match maybe_msg {
                     Some(Ok(msg)) => {
-                        read_watchdog
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + Duration::from_secs(WS_READ_TIMEOUT_SECS));
                         match msg {
                             Message::Text(text) => {
+                                // Canlılık yalnızca depth verisiyle ölçülür: Ping/Pong/Binary sürerken
+                                // akış durursa bayat defter canlıymış gibi basılmamalı.
+                                read_watchdog
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + ctx.read_timeout);
+                                last_depth_at = Some(Instant::now());
                                 let local_recv_ts_us = now_unix_micros();
                                 let start = Instant::now();
                                 let raw: RawDepthUpdate = match serde_json::from_str(text.as_str()) {
@@ -403,7 +454,7 @@ async fn run_session(
                                     Err(e) => {
                                         if let Some(h) = snapshot_task.take() { h.abort(); }
                                         return SessionControl::Resync(SessionOutcome {
-                                            stable_sync: is_stable(synced_since),
+                                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                             retry_after_secs: None,
                                             reason: format!("Bozuk WebSocket JSON paketi: {e}"),
                                         });
@@ -423,7 +474,7 @@ async fn run_session(
                                             synced_since = Some(Instant::now());
                                             ofi.reset();
                                             let seed = ofi.update(syncer.book());
-                                            println!("[SYNCED] Köprü paketi yakalandı! (aktif u={active_u})");
+                                            log_out(format_args!("[SYNCED] Köprü paketi yakalandı! (aktif u={active_u})"));
                                             seed.unwrap_or(0)
                                         } else {
                                             ofi.update(syncer.book()).unwrap_or(0)
@@ -455,7 +506,7 @@ async fn run_session(
                                         let msg = format!("Durum makinesi Resync tetikledi: {reason}");
                                         if let Some(h) = snapshot_task.take() { h.abort(); }
                                         return SessionControl::Resync(SessionOutcome {
-                                            stable_sync: is_stable(synced_since),
+                                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                             retry_after_secs: None,
                                             reason: msg,
                                         });
@@ -465,13 +516,14 @@ async fn run_session(
 
                                 if !snapshot_started && syncer.buffer_len() >= 2 {
                                     snapshot_started = true;
-                                    println!(
+                                    log_out(format_args!(
                                         "[BUFFERING] {} delta tamponda; REST snapshot çekiliyor...",
                                         syncer.buffer_len()
-                                    );
+                                    ));
                                     let http_client = client.clone();
+                                    let url = ctx.snapshot_url.to_string();
                                     snapshot_task =
-                                        Some(tokio::spawn(async move { fetch_snapshot(http_client).await }));
+                                        Some(tokio::spawn(async move { fetch_snapshot(http_client, url).await }));
                                 }
                             }
                             Message::Ping(payload) => {
@@ -485,7 +537,7 @@ async fn run_session(
                                     Ok(Err(e)) => {
                                         if let Some(h) = snapshot_task.take() { h.abort(); }
                                         return SessionControl::Resync(SessionOutcome {
-                                            stable_sync: is_stable(synced_since),
+                                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                             retry_after_secs: None,
                                             reason: format!("Pong gönderilemedi: {e}"),
                                         });
@@ -493,7 +545,7 @@ async fn run_session(
                                     Err(_) => {
                                         if let Some(h) = snapshot_task.take() { h.abort(); }
                                         return SessionControl::Resync(SessionOutcome {
-                                            stable_sync: is_stable(synced_since),
+                                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                             retry_after_secs: None,
                                             reason: format!(
                                                 "Pong gönderimi {WS_PONG_TIMEOUT_SECS} saniye zaman aşımına uğradı"
@@ -505,7 +557,7 @@ async fn run_session(
                             Message::Close(frame) => {
                                 if let Some(h) = snapshot_task.take() { h.abort(); }
                                 return SessionControl::Resync(SessionOutcome {
-                                    stable_sync: is_stable(synced_since),
+                                    stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                                     retry_after_secs: None,
                                     reason: format!("Borsa bağlantıyı kapattı: {frame:?}"),
                                 });
@@ -516,7 +568,7 @@ async fn run_session(
                     Some(Err(e)) => {
                         if let Some(h) = snapshot_task.take() { h.abort(); }
                         return SessionControl::Resync(SessionOutcome {
-                            stable_sync: is_stable(synced_since),
+                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                             retry_after_secs: None,
                             reason: format!("WebSocket okuma hatası: {e}"),
                         });
@@ -524,7 +576,7 @@ async fn run_session(
                     None => {
                         if let Some(h) = snapshot_task.take() { h.abort(); }
                         return SessionControl::Resync(SessionOutcome {
-                            stable_sync: is_stable(synced_since),
+                            stable_sync: is_stable_sync(synced_since, last_depth_at, ctx.min_stable_sync),
                             retry_after_secs: None,
                             reason: "WebSocket akışı sonlandı".to_string(),
                         });
@@ -540,7 +592,7 @@ async fn main() {
     #[allow(deprecated)]
     let tls_init = rustls::crypto::ring::default_provider().install_default();
     if tls_init.is_err() {
-        eprintln!("TLS şifreleme motoru başlatılamadı.");
+        log_err(format_args!("TLS şifreleme motoru başlatılamadı."));
         std::process::exit(1);
     }
 
@@ -550,7 +602,7 @@ async fn main() {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("HTTP istemcisi oluşturulamadı: {e}");
+            log_err(format_args!("HTTP istemcisi oluşturulamadı: {e}"));
             std::process::exit(1);
         }
     };
@@ -559,7 +611,7 @@ async fn main() {
     let storage = match StorageHandle::spawn(StorageConfig::with_data_dir(&data_dir)) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("Parquet kayıt motoru başlatılamadı: {e}");
+            log_err(format_args!("Parquet kayıt motoru başlatılamadı: {e}"));
             std::process::exit(1);
         }
     };
@@ -578,9 +630,9 @@ async fn main() {
     let mut resync_epoch: u64 = 0;
     let mut processed_msgs: u64 = 0;
 
-    println!(
+    log_out(format_args!(
         "Canlı L2 Emir Defteri & Parquet Kayıt Motoru başlatılıyor (Kayıt dizini: {data_dir} | Durdurmak için Ctrl+C / SIGTERM)...\n"
-    );
+    ));
 
     loop {
         if *shutdown_rx.borrow() {
@@ -589,6 +641,10 @@ async fn main() {
         resync_epoch = resync_epoch.saturating_add(1);
 
         let mut ctx = RuntimeContext {
+            ws_url: WS_URL,
+            snapshot_url: SNAPSHOT_URL,
+            read_timeout: Duration::from_secs(WS_READ_TIMEOUT_SECS),
+            min_stable_sync: Duration::from_secs(MIN_STABLE_SYNC_SECS),
             started_at,
             resync_epoch,
             processed_msgs: &mut processed_msgs,
@@ -602,17 +658,11 @@ async fn main() {
             SessionControl::Shutdown => break,
         };
 
-        if outcome.stable_sync {
-            backoff_secs = 1;
-        }
-        let wait_secs = match outcome.retry_after_secs {
-            Some(ra) => ra.max(backoff_secs),
-            None => backoff_secs,
-        };
-        eprintln!(
+        let (wait_secs, next_backoff_secs) = plan_backoff(backoff_secs, &outcome);
+        log_err(format_args!(
             "[RESYNC] {} | {} saniye beklenip yeniden başlanacak...\n",
             outcome.reason, wait_secs
-        );
+        ));
 
         let retry_sleep = tokio::time::sleep(Duration::from_secs(wait_secs));
         tokio::pin!(retry_sleep);
@@ -635,13 +685,13 @@ async fn main() {
             break;
         }
 
-        backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+        backoff_secs = next_backoff_secs;
     }
 
     let final_telemetry = std::sync::Arc::clone(storage.telemetry());
-    println!("[SHUTDOWN] Kanal kapatılıyor, kalan kayıtlar Parquet dosyasına mühürleniyor...");
+    log_out(format_args!("[SHUTDOWN] Kanal kapatılıyor, kalan kayıtlar Parquet dosyasına mühürleniyor..."));
     if let Err(e) = storage.shutdown() {
-        eprintln!("[ERROR] Parquet kapanış mühürleme hatası: {e}");
+        log_err(format_args!("[ERROR] Parquet kapanış mühürleme hatası: {e}"));
         std::process::exit(1);
     }
 
@@ -652,12 +702,23 @@ async fn main() {
         &final_telemetry,
         &latency,
     );
-    println!("[SHUTDOWN] Tüm veriler mühürlendi. Temiz çıkış (kod=0).");
+    log_out(format_args!("[SHUTDOWN] Tüm veriler mühürlendi. Temiz çıkış (kod=0)."));
 }
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome(stable_sync: bool, retry_after_secs: Option<u64>) -> SessionOutcome {
+        SessionOutcome {
+            stable_sync,
+            retry_after_secs,
+            reason: String::new(),
+        }
+    }
 
     #[test]
     fn rate_limit_wait_respects_and_clamps_retry_after() {
@@ -672,8 +733,71 @@ mod tests {
             Some(DEFAULT_418_WAIT_SECS)
         );
         assert_eq!(
-            rate_limit_wait_secs(418, Some("9999")),
-            Some(MAX_RETRY_AFTER_SECS)
+            rate_limit_wait_secs(429, Some("9999")),
+            Some(MAX_429_WAIT_SECS)
+        );
+        // 418'de yasak süresine uyulur; tavan Binance'ın belgelediği en uzun yasak olan 3 gündür.
+        assert_eq!(rate_limit_wait_secs(418, Some("9999")), Some(9_999));
+        assert_eq!(rate_limit_wait_secs(418, Some("259200")), Some(259_200));
+        assert_eq!(
+            rate_limit_wait_secs(418, Some("999999999")),
+            Some(MAX_418_WAIT_SECS)
+        );
+        // HTTP-Date veya negatif değer sayı değildir; güvenli varsayılana düşer.
+        for header in ["Wed, 30 Dec 2026 07:28:00 GMT", "-5", ""] {
+            assert_eq!(
+                rate_limit_wait_secs(429, Some(header)),
+                Some(DEFAULT_429_WAIT_SECS)
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_caps_and_resets_only_after_stable_sync() {
+        let mut backoff = 1;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let (wait, next) = plan_backoff(backoff, &outcome(false, None));
+            waits.push(wait);
+            backoff = next;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
+
+        assert_eq!(plan_backoff(30, &outcome(true, None)), (1, 2));
+        // Retry-After uzunsa o, kısaysa backoff geçerlidir; backoff yine katlanır.
+        assert_eq!(plan_backoff(4, &outcome(false, Some(120))), (120, 8));
+        assert_eq!(plan_backoff(16, &outcome(false, Some(5))), (16, 30));
+    }
+
+    #[test]
+    fn stability_ignores_silence_after_last_depth_packet() {
+        let since = Instant::now();
+        let at = |secs| Some(since + Duration::from_secs(secs));
+        let min = Duration::from_secs(MIN_STABLE_SYNC_SECS);
+        assert!(!is_stable_sync(None, at(100), min));
+        assert!(!is_stable_sync(Some(since), None, min));
+        // 31 sn veri + 15 sn sessizlik: son paket 31. saniyede olduğu için kararlı değildir.
+        assert!(!is_stable_sync(Some(since), at(31), min));
+        assert!(!is_stable_sync(Some(since), at(MIN_STABLE_SYNC_SECS - 1), min));
+        assert!(is_stable_sync(Some(since), at(MIN_STABLE_SYNC_SECS), min));
+        // Son paket senkronizasyondan önce geldiyse süre sıfırdır.
+        assert!(!is_stable_sync(at(100), Some(since), min));
+    }
+
+    #[test]
+    fn fixed_point_formatting_keeps_sign_padding_and_extremes() {
+        assert_eq!(format_fixed(4_506_270, 2), "45062.70");
+        assert_eq!(format_fixed(10, 2), "0.10");
+        assert_eq!(format_fixed(0, 2), "0.00");
+        assert_eq!(format_fixed(-5, 2), "-0.05");
+        assert_eq!(format_fixed(i64::MIN, 2), "-92233720368547758.08");
+
+        assert_eq!(format_signed_fixed(1_005, 3), "+1.005");
+        assert_eq!(format_signed_fixed(0, 3), " 0.000");
+        assert_eq!(format_signed_fixed(-42, 3), "-0.042");
+        assert_eq!(
+            format_signed_fixed(i128::MIN, 3),
+            "-170141183460469231731687303715884105.728"
         );
     }
 }

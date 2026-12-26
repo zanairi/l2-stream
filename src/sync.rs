@@ -321,6 +321,14 @@ impl OrderBookSyncer {
             }
         }
 
+        // Ham snapshot tek başına geçerli olmalı: tampondaki deltalar boş veya çapraz bir
+        // snapshot'ı maskeleyip eksik defteri Synced gösterebilir.
+        if let Err(reason) = Self::check_book_invariant(&new_book) {
+            self.buffer.clear();
+            self.state = SyncState::NeedsResync(reason);
+            return &self.state;
+        }
+
         // u < lastUpdateId olan eski paketleri at
         while let Some(front) = self.buffer.front() {
             if front.final_update_id < snapshot.last_update_id {
@@ -330,14 +338,10 @@ impl OrderBookSyncer {
             }
         }
 
-        // Tampon boşsa snapshot daha yenidir: defteri doğrulayıp yoldaki köprü paketini bekle
+        // Tampon boşsa snapshot daha yenidir: yoldaki köprü paketini bekle
         let first = match self.buffer.pop_front() {
             Some(ev) => ev,
             None => {
-                if let Err(reason) = Self::check_book_invariant(&new_book) {
-                    self.state = SyncState::NeedsResync(reason);
-                    return &self.state;
-                }
                 self.book = new_book;
                 self.bridge_skipped = 0;
                 self.state = SyncState::AwaitingBridge {
@@ -781,6 +785,202 @@ mod tests {
                 event_type: "depthUpdate".to_string(),
                 symbol: "ETHUSDT".to_string(),
             })
+        );
+    }
+
+    const BID: &[(&str, &str)] = &[("45000.00", "1.000")];
+    const ASK: &[(&str, &str)] = &[("45000.10", "1.000")];
+
+    fn synced_at_105() -> OrderBookSyncer {
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
+        assert_eq!(
+            *syncer.apply_snapshot(&make_snapshot(102, BID, ASK)),
+            SyncState::Synced { last_u: 105 }
+        );
+        syncer
+    }
+
+    fn awaiting_bridge_at_105() -> OrderBookSyncer {
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        assert_eq!(
+            *syncer.apply_snapshot(&make_snapshot(105, BID, ASK)),
+            SyncState::AwaitingBridge { snapshot_id: 105 }
+        );
+        syncer
+    }
+
+    fn assert_rejected(syncer: &OrderBookSyncer, expected: ResyncReason) {
+        assert_eq!(*syncer.state(), SyncState::NeedsResync(expected));
+        assert_eq!(syncer.buffer_len(), 0);
+        assert_eq!(syncer.book().bid_depth(), 0);
+        assert_eq!(syncer.book().ask_depth(), 0);
+    }
+
+    #[test]
+    fn rejects_empty_or_crossed_snapshot_even_if_buffered_delta_masks_it() {
+        // Delta tek başına iki tarafı da doldurur; boş snapshot yine de reddedilmeli.
+        for (bids, asks) in [(&[][..], &[][..]), (BID, &[]), (&[], ASK)] {
+            let mut syncer = OrderBookSyncer::with_default_buffer();
+            syncer.on_delta(make_delta(100, 105, 99, BID, ASK));
+            syncer.apply_snapshot(&make_snapshot(102, bids, asks));
+            assert_rejected(
+                &syncer,
+                ResyncReason::CrossedOrEmptyBook {
+                    best_bid: bids.first().map(|_| 4_500_000),
+                    best_ask: asks.first().map(|_| 4_500_010),
+                },
+            );
+        }
+
+        // Çapraz kademeyi silen delta, çapraz snapshot'ı geçerli kılmamalı.
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(100, 105, 99, &[("45001.00", "0.000")], &[]));
+        let crossed = make_snapshot(102, &[("45000.00", "1.000"), ("45001.00", "1.000")], ASK);
+        syncer.apply_snapshot(&crossed);
+        assert_rejected(
+            &syncer,
+            ResyncReason::CrossedOrEmptyBook {
+                best_bid: Some(4_500_100),
+                best_ask: Some(4_500_010),
+            },
+        );
+    }
+
+    #[test]
+    fn parse_error_on_any_path_triggers_resync_and_clears_book() {
+        let bad: &[(&str, &str)] = &[("45000.001", "1.000")];
+        let expected = || ResyncReason::ParseError(ParseFixedError::TooManyDecimals);
+
+        // Snapshot satırları: tek bozuk satır sessizce atlanmamalı.
+        let mixed: &[(&str, &str)] = &[("45000.00", "1.000"), ("45000.001", "1.000")];
+        for (bids, asks) in [(mixed, ASK), (BID, mixed)] {
+            let mut syncer = OrderBookSyncer::with_default_buffer();
+            syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
+            syncer.apply_snapshot(&make_snapshot(102, bids, asks));
+            assert_rejected(&syncer, expected());
+        }
+
+        // Tampon tekrarı: köprü paketi ve ondan sonraki paket.
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(100, 105, 99, bad, &[]));
+        syncer.on_delta(make_delta(106, 110, 105, &[], &[]));
+        syncer.apply_snapshot(&make_snapshot(102, BID, ASK));
+        assert_rejected(&syncer, expected());
+
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
+        syncer.on_delta(make_delta(106, 110, 105, &[], bad));
+        syncer.on_delta(make_delta(111, 115, 110, &[], &[]));
+        syncer.apply_snapshot(&make_snapshot(102, BID, ASK));
+        assert_rejected(&syncer, expected());
+
+        // Canlı akış: köprü beklerken ve Synced iken.
+        let mut syncer = awaiting_bridge_at_105();
+        syncer.on_delta(make_delta(106, 110, 105, bad, &[]));
+        assert_rejected(&syncer, expected());
+
+        let mut syncer = synced_at_105();
+        syncer.on_delta(make_delta(106, 110, 105, bad, &[]));
+        assert_rejected(&syncer, expected());
+    }
+
+    #[test]
+    fn each_monotonicity_condition_is_enforced_on_its_own() {
+        // (U, u): yalnızca U <= last_u ihlali, ardından yalnızca u < U ihlali. pu hep doğru.
+        for (first_u, final_u) in [(105, 110), (110, 108)] {
+            let expected = || ResyncReason::InvalidSequenceOrder {
+                last_u: Some(105),
+                first_u,
+                final_u,
+            };
+            let mut syncer = synced_at_105();
+            syncer.on_delta(make_delta(first_u, final_u, 105, &[], &[]));
+            assert_rejected(&syncer, expected());
+
+            let mut syncer = OrderBookSyncer::with_default_buffer();
+            syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
+            syncer.on_delta(make_delta(first_u, final_u, 105, &[], &[]));
+            syncer.apply_snapshot(&make_snapshot(102, BID, ASK));
+            assert_rejected(&syncer, expected());
+        }
+
+        // Köprü paketinde U > u: hem tampondan hem AwaitingBridge üzerinden.
+        let expected = || ResyncReason::InvalidSequenceOrder {
+            last_u: None,
+            first_u: 120,
+            final_u: 110,
+        };
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(120, 110, 99, &[], &[]));
+        syncer.apply_snapshot(&make_snapshot(105, BID, ASK));
+        assert_rejected(&syncer, expected());
+
+        let mut syncer = awaiting_bridge_at_105();
+        syncer.on_delta(make_delta(120, 110, 99, &[], &[]));
+        assert_rejected(&syncer, expected());
+    }
+
+    #[test]
+    fn accepts_exact_boundary_update_ids() {
+        // (U, u, pu), snapshot lastUpdateId = 105:
+        // u == lastUpdateId | pu == lastUpdateId ve tek kimlikli paket (U == u)
+        for (first_u, final_u, pu) in [(100, 105, 99), (106, 106, 105)] {
+            let mut buffered = OrderBookSyncer::with_default_buffer();
+            buffered.on_delta(make_delta(first_u, final_u, pu, &[], &[]));
+            buffered.apply_snapshot(&make_snapshot(105, BID, ASK));
+
+            let mut bridged = awaiting_bridge_at_105();
+            bridged.on_delta(make_delta(first_u, final_u, pu, &[], &[]));
+
+            for mut syncer in [buffered, bridged] {
+                assert_eq!(*syncer.state(), SyncState::Synced { last_u: final_u });
+                // Synced akışta da U == u geçerlidir.
+                let next = final_u + 1;
+                syncer.on_delta(make_delta(next, next, final_u, &[], &[]));
+                assert_eq!(*syncer.state(), SyncState::Synced { last_u: next });
+            }
+        }
+
+        // Tampon tekrarındaki ikinci pakette de U == u geçerlidir.
+        let mut syncer = OrderBookSyncer::with_default_buffer();
+        syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
+        syncer.on_delta(make_delta(106, 106, 105, &[], &[]));
+        assert_eq!(
+            *syncer.apply_snapshot(&make_snapshot(102, BID, ASK)),
+            SyncState::Synced { last_u: 106 }
+        );
+    }
+
+    #[test]
+    fn bridge_packet_that_crosses_book_is_rejected() {
+        let mut syncer = awaiting_bridge_at_105();
+        syncer.on_delta(make_delta(106, 110, 105, &[("45000.10", "1.000")], &[]));
+        assert_rejected(
+            &syncer,
+            ResyncReason::CrossedOrEmptyBook {
+                best_bid: Some(4_500_010),
+                best_ask: Some(4_500_010),
+            },
+        );
+    }
+
+    #[test]
+    fn wrong_header_in_synced_stream_clears_book_and_late_snapshot_is_ignored() {
+        let mut syncer = synced_at_105();
+        syncer.apply_snapshot(&make_snapshot(500, &[("1.00", "1.000")], &[("2.00", "1.000")]));
+        assert_eq!(*syncer.state(), SyncState::Synced { last_u: 105 });
+        assert_eq!(syncer.book().spread(), Some(10));
+
+        let mut wrong_event = make_delta(106, 110, 105, &[], &[]);
+        wrong_event.event_type = "bookTicker".to_string();
+        syncer.on_delta(wrong_event);
+        assert_rejected(
+            &syncer,
+            ResyncReason::InvalidMessageMeta {
+                event_type: "bookTicker".to_string(),
+                symbol: "BTCUSDT".to_string(),
+            },
         );
     }
 }
