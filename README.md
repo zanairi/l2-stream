@@ -1,29 +1,31 @@
 # L2 Order Book Recorder
 
-A Rust program that follows the live Binance Futures BTCUSDT order book, keeps an up-to-date copy in
-memory and records every update to disk.
+A Rust program that follows the live Binance Futures BTCUSDT order book, keeps a copy of it in memory
+and records the top 5 levels to disk after every update.
 
 An order book is the list of waiting buy and sell orders, sorted by price. "L2" is the version that
 shows the total amount at each price level. The exchange does not keep sending the whole book. About
 10 times per second it sends only the levels that changed. If a single one of those packets is missed,
-the local copy is wrong from then on, and nothing about it looks wrong. That is the problem this
-project solves.
+the local copy is wrong from then on, and nothing about it looks wrong. This project focuses on
+noticing when that happens and recovering from it.
 
-**How missing data is handled:** the engine checks that every packet continues exactly where the
-previous one ended. If anything is missing, it notices, throws the book away and rebuilds it. A book
-with a gap in its updates is never recorded as if it were correct. Data sent while the connection is
-down cannot be recovered, but the break is clearly visible in the recording: the `resync_epoch` column
-changes.
+**How missing data is handled:** the engine checks that each packet continues where the previous one
+ended. If there is a gap, it discards the book and rebuilds it instead of carrying on with a wrong one.
+Data sent while the connection is down is not recovered. The break can be seen in the recording,
+because the `resync_epoch` column changes.
+
+**Status:** the longest live run checked against the exchange's raw data so far is 6.5 minutes
+([results](#live-comparison)). The engine has not been tested over days of continuous use.
 
 ## What it does
 
-- Keeps the order book in step with the exchange and detects lost, out-of-order and malformed packets.
+- Applies the exchange's updates in order and checks for lost, out-of-order and malformed packets.
 - Reconnects on its own when the connection drops, and respects the exchange's request limits.
 - On every update, computes the spread, the buy/sell balance of the top 5 levels and the order flow
   imbalance (OFI).
 - Writes the results to Parquet files that Python, DuckDB and Polars can read directly.
 - Measures its own processing time.
-- Saves everything it still holds before shutting down.
+- Writes the records it still holds to disk when it is stopped normally.
 
 It does not trade and needs no account or API key. It only reads public market data.
 
@@ -57,8 +59,8 @@ While running, it prints a summary every second and a health line every minute:
 | `OFI` | Net order flow at the best prices (BTC), over the last second and for the last packet; positive means buying pressure |
 | `p50/95/99` | Processing time of the last 1,000 packets: 50%, 95% and 99% of them took no longer than this |
 | `Pkt` | Number of packets measured so far |
-| `written_rows`, `sealed_rows` | Rows handed to the file writer, and rows safely stored in finished files |
-| `dropped_records` | Records discarded because the disk could not keep up; should always be `0` |
+| `written_rows`, `sealed_rows` | Rows handed to the file writer, and rows stored in finished files |
+| `dropped_records` | Records discarded because the disk could not keep up; should stay at `0` |
 
 `sealed_rows` stays at `0` for the first 5 minutes because a file is only finished every 5 minutes.
 
@@ -146,12 +148,12 @@ flowchart LR
 Main design decisions:
 
 - **Prices are whole numbers, not decimals.** Floating-point numbers introduce tiny errors (`0.1 + 0.2`
-  is not exactly `0.3`), which could make one price look like two different levels. Whole numbers rule
-  that out.
+  is not exactly `0.3`), which could make one price look like two different levels. Whole numbers avoid
+  that.
 - **A file is finished every 5 minutes.** A Parquet file cannot be read until it is finished. Short
   files limit what a sudden crash can lose to about the last 5 minutes.
-- **An unfinished file never gets the `.parquet` name.** Files are written as `.tmp` and renamed only
-  once their contents are safely on disk.
+- **Unfinished files are easy to tell apart.** A file is written with a `.tmp` name and renamed to
+  `.parquet` only after its contents have been written to disk.
 
 ## When something goes wrong
 
@@ -161,9 +163,9 @@ Main design decisions:
 | Connection drops | Retries after 1, 2, 4 … up to 30 seconds |
 | Connected, but no data for 15 seconds | Stops showing the outdated book and reconnects |
 | Exchange reports too many requests (HTTP 429/418) | Waits as long as the exchange asks (at most 5 minutes for 429) |
-| `Ctrl+C` or `docker stop` | Saves all records and exits with code `0` |
+| `Ctrl+C` or `docker stop` | Writes the remaining records and exits with code `0` |
 | Disk full or folder not writable | Prints the error and exits with code `1` instead of running without recording |
-| Process is killed | Loses about the last 5 minutes at most; finished files stay intact |
+| Process is killed | Loses up to about the last 5 minutes; files finished before that are kept |
 | A second engine is started on the same folder | The second one refuses to start and says why |
 
 ## Tests
@@ -192,7 +194,8 @@ recorded the raw packets sent by the exchange, and the two recordings were then 
 | Processing time (p50 / p95 / p99) | 64 / 186 / 409 µs |
 | Memory use | about 13 MB |
 
-Times were measured on a laptop (WSL2) and do not include network delay.
+Times were measured on a laptop (WSL2) and do not include network delay. This was a short run, so it
+says little about long-term stability.
 
 A 48-hour non-stop test has not been done yet; its result will be added here.
 
@@ -220,6 +223,8 @@ A 48-hour non-stop test has not been done yet; its result will be added here.
   `exchange_event_ts_ms`.
 - **Changes inside a packet are not visible.** The exchange groups changes into one packet every
   100 milliseconds.
+- **A real power cut has not been tested.** File contents are flushed to disk before a file is renamed,
+  but crashes were only tried by killing the process.
 - **Outside Docker, nothing restarts the engine.** After a disk error the process exits. Docker starts
   it again; `cargo run` does not.
 

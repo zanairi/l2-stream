@@ -248,7 +248,7 @@ impl StorageTelemetry {
         self.written_rows.load(Ordering::Relaxed)
     }
 
-    /// Rows in files that were `fsync`ed and renamed to `.parquet`; a crash cannot lose them.
+    /// Rows in files that were `fsync`ed and renamed to `.parquet`, so they should survive a crash.
     pub fn sealed_rows(&self) -> u64 {
         self.sealed_rows.load(Ordering::Relaxed)
     }
@@ -1032,8 +1032,8 @@ mod tests {
     }
 
     #[test]
-    fn graceful_shutdown_flushes_unfilled_final_batch_without_loss()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn graceful_shutdown_writes_the_unfilled_final_batch() -> Result<(), Box<dyn std::error::Error>>
+    {
         let tmp = TempTestDir::new("shutdown")?;
         let mut cfg = StorageConfig::with_data_dir(&tmp.path);
         // The row and time thresholds are deliberately very high,
