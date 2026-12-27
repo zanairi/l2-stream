@@ -3,7 +3,7 @@ name = "l2-stream"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Binance Futures BTCUSDT emir defterini izleyip Parquet'e kaydeden motor"
+description = "Live L2 order book recorder for Binance Futures BTCUSDT, writing to Parquet"
 license = "MIT"
 repository = "https://github.com/zanairi/l2-stream"
 publish = false
@@ -20,6 +20,6 @@ serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
-# Yalnızca oturum testlerindeki yerel sahte borsa (127.0.0.1) için
+# Only for the local fake exchange (127.0.0.1) in the session tests
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["io-util"] }

@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: l2-stream
     restart: unless-stopped
-    # ./data klasörünün sahibiyle aynı olmalı; farklıysa: L2_UID=$(id -u) L2_GID=$(id -g)
+    # Must match the owner of ./data; to change it: L2_UID=$(id -u) L2_GID=$(id -g)
     user: "${L2_UID:-1000}:${L2_GID:-1000}"
     read_only: true
     cap_drop:

@@ -1,6 +1,6 @@
-//! Kaydedilmiş Parquet dosyalarını okuyup doğrular.
+//! Reads recorded Parquet files and checks that they are valid.
 //!
-//! `cargo run --release --example inspect_parquet -- [klasör veya dosya]` (varsayılan: `data`)
+//! `cargo run --release --example inspect_parquet -- [folder or file]` (default: `data`)
 
 use std::env;
 use std::error::Error;
@@ -12,10 +12,11 @@ use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Error>> {
-    let mut raw = File::open(path).map_err(|e| format!("{} açılamadı: {e}", path.display()))?;
+    let mut raw =
+        File::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
     let size_bytes = raw.metadata()?.len();
     if size_bytes < 8 {
-        return Err(format!("Dosya çok küçük ({size_bytes} bayt): {}", path.display()).into());
+        return Err(format!("file is too small ({size_bytes} bytes): {}", path.display()).into());
     }
 
     let mut head_magic = [0_u8; 4];
@@ -25,7 +26,7 @@ fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
     raw.read_exact(&mut tail_magic)?;
     if &head_magic != b"PAR1" || &tail_magic != b"PAR1" {
         return Err(format!(
-            "Geçersiz Parquet PAR1 imzası (head={head_magic:?}, tail={tail_magic:?}): {}",
+            "invalid Parquet PAR1 signature (head={head_magic:?}, tail={tail_magic:?}): {}",
             path.display()
         )
         .into());
@@ -51,39 +52,39 @@ fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
         let ts_ms = batch
             .column_by_name("exchange_event_ts_ms")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or("exchange_event_ts_ms sütunu okunamadı")?;
+            .ok_or("exchange_event_ts_ms column is missing or has the wrong type")?;
         let u_id = batch
             .column_by_name("final_update_id")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-            .ok_or("final_update_id sütunu okunamadı")?;
+            .ok_or("final_update_id column is missing or has the wrong type")?;
         let epoch = batch
             .column_by_name("resync_epoch")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-            .ok_or("resync_epoch sütunu okunamadı")?;
+            .ok_or("resync_epoch column is missing or has the wrong type")?;
         let bid = batch
             .column_by_name("best_bid")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or("best_bid sütunu okunamadı")?;
+            .ok_or("best_bid column is missing or has the wrong type")?;
         let ask = batch
             .column_by_name("best_ask")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or("best_ask sütunu okunamadı")?;
+            .ok_or("best_ask column is missing or has the wrong type")?;
         let spr = batch
             .column_by_name("spread")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or("spread sütunu okunamadı")?;
+            .ok_or("spread column is missing or has the wrong type")?;
         let imb = batch
             .column_by_name("imbalance_5")
             .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
-            .ok_or("imbalance_5 sütunu okunamadı")?;
+            .ok_or("imbalance_5 column is missing or has the wrong type")?;
         let ofi = batch
             .column_by_name("ofi")
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or("ofi sütunu okunamadı")?;
+            .ok_or("ofi column is missing or has the wrong type")?;
         let lat = batch
             .column_by_name("internal_latency_us")
             .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-            .ok_or("internal_latency_us sütunu okunamadı")?;
+            .ok_or("internal_latency_us column is missing or has the wrong type")?;
 
         for idx in 0..rows {
             let b = bid.value(idx);
@@ -91,7 +92,7 @@ fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
             let s = spr.value(idx);
             if b <= 0 || a <= b || s != a - b {
                 return Err(format!(
-                    "Defter değişmezi ihlali ({}, satır {}): bid={b}, ask={a}, spread={s}",
+                    "inconsistent book ({}, row {}): bid={b}, ask={a}, spread={s}",
                     path.display(),
                     total_rows + idx
                 )
@@ -128,7 +129,7 @@ fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
 
     writeln!(
         out,
-        "[OK] {} | boyut={}B | row_groups={} | sütun={} | satır={}",
+        "[OK] {} | size={}B | row_groups={} | columns={} | rows={}",
         path.display(),
         size_bytes,
         num_row_groups,
@@ -136,10 +137,10 @@ fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
         total_rows
     )?;
     if let Some(first) = first_sample {
-        writeln!(out, "     ilk satır -> {first}")?;
+        writeln!(out, "     first row -> {first}")?;
     }
     if let Some(last) = last_sample {
-        writeln!(out, "     son satır -> {last}")?;
+        writeln!(out, "     last row  -> {last}")?;
     }
 
     Ok(total_rows)
@@ -174,17 +175,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     parquet_files.sort();
     tmp_files.sort();
 
-    // println! kapalı pipe'ta (`| head`) panikler; writeln! hatayı döndürür.
+    // println! panics on a closed pipe (`| head`); writeln! returns the error instead.
     let mut out = std::io::stdout().lock();
     for file in &tmp_files {
         writeln!(
             out,
-            "[ATLANDI] {} | mühürlenmemiş: motor hâlâ yazıyor veya ani sonlanmadan kalmış",
+            "[SKIPPED] {} | not sealed: still being written, or left over from an abrupt end",
             file.display()
         )?;
     }
     if parquet_files.is_empty() {
-        return Err("Doğrulanacak .parquet dosyası bulunamadı.".into());
+        return Err("no .parquet files to check".into());
     }
 
     let mut grand_total = 0_usize;
@@ -193,7 +194,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     writeln!(
         out,
-        "\n[DOĞRULAMA BAŞARILI] {} dosya incelendi, atlanan .tmp={}, toplam okunan satır={grand_total}",
+        "\n[ALL VALID] files checked={}, .tmp files skipped={}, rows read={grand_total}",
         parquet_files.len(),
         tmp_files.len()
     )?;

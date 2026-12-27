@@ -64,7 +64,7 @@ impl OrderBook {
             .map(|(&price, &qty)| PriceLevel { price, qty })
     }
 
-    // BTreeMap küçükten büyüğe sıralı olduğu için en iyi alışlar mutlaka tersten (.rev()) okunur.
+    // BTreeMap sorts in ascending order, so the best bids must be read in reverse (.rev()).
     pub fn top_bids(&self, depth: usize) -> impl Iterator<Item = PriceLevel> + '_ {
         self.bids
             .iter()
@@ -189,7 +189,7 @@ mod tests {
             final_update_id: 2,
             prev_final_update_id: 0,
             bids: vec![["45062.60".to_string(), "9.000".to_string()]],
-            asks: vec![["BOZUK_FIYAT".to_string(), "1.000".to_string()]],
+            asks: vec![["BAD_PRICE".to_string(), "1.000".to_string()]],
         };
 
         let res = book.apply_raw_update(&bad_packet);

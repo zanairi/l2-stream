@@ -1,8 +1,8 @@
 use serde::Deserialize;
 use std::fmt;
 
-pub const PRICE_DECIMALS: u32 = 2; // Örn: "45062.70" -> 4_506_270 (1 tick = 0.01)
-pub const QTY_DECIMALS: u32 = 3; // Örn: "5.914"    -> 5_914     (1 lot  = 0.001)
+pub const PRICE_DECIMALS: u32 = 2; // e.g. "45062.70" -> 4_506_270 (1 tick = 0.01)
+pub const QTY_DECIMALS: u32 = 3; // e.g. "5.914"    -> 5_914     (1 lot  = 0.001)
 pub const EXPECTED_EVENT_TYPE: &str = "depthUpdate";
 pub const EXPECTED_SYMBOL: &str = "BTCUSDT";
 
@@ -50,13 +50,13 @@ pub enum ParseFixedError {
 impl fmt::Display for ParseFixedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyInput => write!(f, "Boş sayı metni geldi"),
+            Self::EmptyInput => write!(f, "empty number"),
             Self::InvalidFormat => {
-                write!(f, "Geçersiz sayı biçimi (negatif veya rakam dışı karakter)")
+                write!(f, "invalid number format (negative or non-digit character)")
             }
-            Self::TooManyDecimals => write!(f, "Beklenenden fazla ondalık basamak var"),
-            Self::Overflow => write!(f, "Sayı i64 sınırını aştı (taşma)"),
-            Self::NonPositivePrice => write!(f, "Fiyat sıfır veya negatif olamaz"),
+            Self::TooManyDecimals => write!(f, "more decimal places than expected"),
+            Self::Overflow => write!(f, "number does not fit in an i64"),
+            Self::NonPositivePrice => write!(f, "price must be greater than zero"),
         }
     }
 }
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(packet.prev_final_update_id, 12512040262890);
         assert_eq!(packet.first_update_id, 12512040262981);
         assert_eq!(packet.event_time, 1797905079229);
-        // Uzunluk yetmez: "b" ve "a" yer değiştirse de iki taraf birer satır kalır.
+        // Checking lengths is not enough: with "b" and "a" swapped, each side still has one row.
         assert_eq!(packet.bids, [["45062.60", "3.513"]]);
         assert_eq!(packet.asks, [["45062.70", "5.914"]]);
         assert!(packet.has_expected_header());

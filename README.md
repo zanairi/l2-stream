@@ -1,32 +1,35 @@
-# L2 Emir Defteri Kaydedici
+# L2 Order Book Recorder
 
-Binance Futures'taki BTCUSDT emir defterini canlı izleyen, bellekte güncel tutan ve her
-güncellemeyi diske kaydeden bir Rust programı.
+A Rust program that follows the live Binance Futures BTCUSDT order book, keeps an up-to-date copy in
+memory and records every update to disk.
 
-Emir defteri, bekleyen alış ve satış emirlerinin fiyatlara göre listesidir. "L2", bu listenin her
-fiyat kademesindeki toplam miktarı gösteren halidir. Borsa defterin tamamını sürekli göndermez;
-saniyede yaklaşık 10 kez yalnızca değişen kademeleri gönderir. Tek bir paket kaçarsa eldeki defter
-artık yanlıştır ve bunu dışarıdan bakarak anlamak mümkün değildir. Bu projenin çözdüğü sorun budur.
+An order book is the list of waiting buy and sell orders, sorted by price. "L2" is the version that
+shows the total amount at each price level. The exchange does not keep sending the whole book. About
+10 times per second it sends only the levels that changed. If a single one of those packets is missed,
+the local copy is wrong from then on, and nothing about it looks wrong. That is the problem this
+project solves.
 
-**Eksik veri nasıl ele alınır:** borsanın gönderdiği her paketin bir öncekinin devamı olduğu
-denetlenir. Arada eksik varsa motor bunu fark eder, defteri atar ve baştan kurar. Sırası bozulmuş
-bir defter hiçbir zaman doğruymuş gibi kaydedilmez. Bağlantının koptuğu süredeki veri ise geri
-getirilemez; bu boşluk kayıtlarda açıkça görünür (`resync_epoch` sütunu değişir).
+**How missing data is handled:** the engine checks that every packet continues exactly where the
+previous one ended. If anything is missing, it notices, throws the book away and rebuilds it. A book
+with a gap in its updates is never recorded as if it were correct. Data sent while the connection is
+down cannot be recovered, but the break is clearly visible in the recording: the `resync_epoch` column
+changes.
 
-## Neler yapar
+## What it does
 
-- Emir defterini borsayla aynı tutar; paket kaybını, sıra hatasını ve bozuk veriyi yakalar.
-- Bağlantı kopunca kendiliğinden yeniden bağlanır, borsanın istek sınırlarına uyar.
-- Her güncellemede fiyat farkını, ilk 5 kademedeki alış/satış dengesini ve emir akışını (OFI) hesaplar.
-- Sonuçları Parquet dosyalarına yazar. Python, DuckDB veya Polars ile doğrudan okunur.
-- Kendi işlem süresini ölçer.
-- Kapatılırken eldeki bütün kayıtları diske yazar.
+- Keeps the order book in step with the exchange and detects lost, out-of-order and malformed packets.
+- Reconnects on its own when the connection drops, and respects the exchange's request limits.
+- On every update, computes the spread, the buy/sell balance of the top 5 levels and the order flow
+  imbalance (OFI).
+- Writes the results to Parquet files that Python, DuckDB and Polars can read directly.
+- Measures its own processing time.
+- Saves everything it still holds before shutting down.
 
-Al-sat yapmaz, hesap veya API anahtarı istemez. Yalnızca herkese açık piyasa verisini okur.
+It does not trade and needs no account or API key. It only reads public market data.
 
-## Çalıştırma
+## Getting started
 
-Rust 1.89 veya üzeri gerekir ([kurulum](https://rustup.rs)).
+You need Rust 1.89 or newer ([install](https://rustup.rs)).
 
 ```bash
 git clone https://github.com/zanairi/l2-stream.git
@@ -34,30 +37,32 @@ cd l2-stream
 cargo run --release
 ```
 
-Durdurmak için `Ctrl+C`. Kayıtlar `data/` klasörüne yazılır. Başka bir klasör için:
+Press `Ctrl+C` to stop. Recordings go to the `data/` folder. To use another folder:
 
 ```bash
-L2_DATA_DIR=/baska/klasor cargo run --release
+L2_DATA_DIR=/path/to/folder cargo run --release
 ```
 
-Çalışırken saniyede bir özet, dakikada bir sağlık satırı basar:
+While running, it prints a summary every second and a health line every minute:
 
 ```text
-[SYNCED] Mid: 49199.95  | Spr: 0.10  | Imb(5): +0.46  | OFI(1s/son): +12.551 / -0.370 | p50/95/99: 83/272/541µs   | Pkt: 976
-[HEALTH] uptime_s=360 sessions=1 ... written_rows=3494 sealed_rows=2947 dropped_records=0 ...
+[SYNCED] Mid: 49290.95  | Spr: 0.10  | Imb(5): +0.33  | OFI(1s/last): -0.764 / +0.205 | p50/95/99: 71/219/492µs   | Pkt: 307
+[HEALTH] uptime_s=60 sessions=1 ... written_rows=531 sealed_rows=0 dropped_records=0 ...
 ```
 
-| Alan | Anlamı |
+| Field | Meaning |
 | :--- | :--- |
-| `Mid`, `Spr` | En iyi alış ile satışın ortası ve aralarındaki fark (USDT) |
-| `Imb(5)` | İlk 5 kademenin dengesi: `+1` tamamen alış, `-1` tamamen satış ağırlıklı |
-| `OFI` | En iyi fiyatlardaki net emir akışı (BTC); artı değer alış baskısı |
-| `p50/95/99` | Son 1.000 paketin işlem süresi: yarısı, %95'i ve %99'u bu sürenin altında |
-| `Pkt` | Şimdiye kadar ölçülen paket sayısı |
-| `written_rows`, `sealed_rows` | Yazıcıya verilen ve diske kalıcı olarak yazılmış satır sayısı |
-| `dropped_records` | Diske yetişilemediği için atılan kayıt; her zaman `0` olmalı |
+| `Mid`, `Spr` | Midpoint between the best bid and best ask, and the gap between them (USDT) |
+| `Imb(5)` | Balance of the top 5 levels: `+1` is all buyers, `-1` is all sellers |
+| `OFI` | Net order flow at the best prices (BTC), over the last second and for the last packet; positive means buying pressure |
+| `p50/95/99` | Processing time of the last 1,000 packets: 50%, 95% and 99% of them took no longer than this |
+| `Pkt` | Number of packets measured so far |
+| `written_rows`, `sealed_rows` | Rows handed to the file writer, and rows safely stored in finished files |
+| `dropped_records` | Records discarded because the disk could not keep up; should always be `0` |
 
-### Docker ile
+`sealed_rows` stays at `0` for the first 5 minutes because a file is only finished every 5 minutes.
+
+### With Docker
 
 ```bash
 docker compose up -d --build
@@ -65,99 +70,103 @@ docker compose logs -f
 docker compose stop
 ```
 
-Konteyner root yetkisi olmadan, 1000 numaralı kullanıcıyla çalışır ve `./data` klasörüne yazar.
-Kendi kullanıcı numaranız farklıysa (`id -u` ile görülür):
+The container runs without root privileges, as user 1000, and writes to `./data`. If your user ID is
+different (check with `id -u`):
 
 ```bash
 L2_UID=$(id -u) L2_GID=$(id -g) docker compose up -d --build
 ```
 
-## Kaydedilen veri
+## Recorded data
 
-Her paket bir satırdır. Fiyat ve miktarlar yuvarlama hatası olmaması için tam sayı saklanır: fiyatı
-100'e, miktarı 1.000'e bölerek gerçek değeri bulursunuz.
+Each packet becomes one row. Prices and amounts are stored as whole numbers to avoid rounding errors:
+divide prices by 100 and amounts by 1,000 to get the real values.
 
-| Sütun | Açıklama |
+| Column | Description |
 | :--- | :--- |
-| `exchange_event_ts_ms` | Borsanın paketi oluşturduğu an (Unix, milisaniye) |
-| `local_recv_ts_us` | Paketin bu bilgisayara ulaştığı an (Unix, mikrosaniye) |
-| `final_update_id` | Paketin borsadaki son sıra numarası |
-| `resync_epoch` | Kesintisiz bir oturumun kimliği; değiştiyse arada kopma olmuştur |
-| `best_bid`, `best_ask`, `spread` | En iyi alış, en iyi satış ve farkları (÷100) |
-| `imbalance_5` | İlk 5 kademenin dengesi, `-1` ile `+1` arası |
-| `ofi` | Bir önceki pakete göre net emir akışı (÷1.000) |
-| `internal_latency_us` | Paketin işlenme süresi (mikrosaniye) |
-| `bid_p1..5`, `bid_q1..5` | İlk 5 alış kademesinin fiyatı ve miktarı |
-| `ask_p1..5`, `ask_q1..5` | İlk 5 satış kademesinin fiyatı ve miktarı |
+| `exchange_event_ts_ms` | When the exchange created the packet (Unix time, milliseconds) |
+| `local_recv_ts_us` | When the packet reached this computer (Unix time, microseconds) |
+| `final_update_id` | Last update number contained in the packet |
+| `resync_epoch` | Identifies one unbroken session; a new value means there was a break |
+| `best_bid`, `best_ask`, `spread` | Best buy price, best sell price and their difference (÷100) |
+| `imbalance_5` | Balance of the top 5 levels, from `-1` to `+1` |
+| `ofi` | Net order flow since the previous packet (÷1,000) |
+| `internal_latency_us` | Time spent processing the packet (microseconds) |
+| `bid_p1..5`, `bid_q1..5` | Price and amount of the top 5 buy levels |
+| `ask_p1..5`, `ask_q1..5` | Price and amount of the top 5 sell levels |
 
-Dosya adları UTC saatini taşır: `btcusdt_2026-12-27_02.parquet`, aynı saatin devamı `..._part02.parquet`.
-Kısa bir koşudan hesaplanan günlük boyut yaklaşık 50 MB'tır.
+File names contain the UTC hour: `btcusdt_2026-12-27_02.parquet`, followed by
+`btcusdt_2026-12-27_02_part02.parquet` and so on within the same hour. Based on a short run, a full day
+takes about 50 MB.
 
-Python ile okuma:
+Reading the files with Python:
 
 ```python
 import polars as pl
 
 df = pl.read_parquet("data/*.parquet").with_columns(
-    pl.from_epoch("exchange_event_ts_ms", time_unit="ms").alias("zaman"),
+    pl.from_epoch("exchange_event_ts_ms", time_unit="ms").alias("time"),
     pl.col("best_bid", "best_ask", "spread") / 100,
     pl.col("bid_q1", "ask_q1", "ofi") / 1000,
 )
-print(df.select("zaman", "best_bid", "best_ask", "imbalance_5", "ofi"))
+print(df.select("time", "best_bid", "best_ask", "imbalance_5", "ofi"))
 ```
 
-Dosyaların sağlam olduğunu denetleyen küçük bir araç da vardır:
+A small tool checks that the recorded files are valid:
 
 ```bash
 cargo run --release --example inspect_parquet
 ```
 
-## Nasıl çalışır
+## How it works
 
 ```mermaid
 flowchart LR
-    A[Binance<br>canlı akış] --> B[Sıra denetimi]
-    S[Binance<br>tam defter] --> B
-    B --> C[Bellekteki defter]
-    C --> D[Ölçümler]
-    D --> E[Kuyruk]
-    E --> F[Yazıcı]
+    A[Binance<br>live stream] --> B[Sequence check]
+    S[Binance<br>full book] --> B
+    B --> C[Book in memory]
+    C --> D[Metrics]
+    D --> E[Queue]
+    E --> F[Writer]
     F --> G[(Parquet)]
-    B -. hata .-> R[Defteri at,<br>yeniden bağlan]
+    B -. error .-> R[Discard the book,<br>reconnect]
     R -.-> A
 ```
 
-1. **Bağlan ve biriktir.** Önce canlı akışa bağlanılır ve gelen paketler biriktirilir. Defterin tam
-   hali ancak bundan sonra istenir; ters sırada iki işlem arasında gelen paketler kaybolurdu.
-2. **Birleştir.** Tam defterde zaten bulunan eski paketler atılır, kalanlar sırayla uygulanır.
-3. **Denetle.** Her pakette sıra numarasının öncekini izlediği ve en iyi alışın en iyi satıştan düşük
-   olduğu doğrulanır. Biri bile tutmazsa defter atılır ve 1. adıma dönülür.
-4. **Ölç ve kaydet.** Ölçümler hesaplanır, satır bir kuyruğa bırakılır. Diske yazma ayrı bir iş
-   parçacığındadır; disk yavaşlasa da canlı akış beklemez.
+1. **Connect and buffer.** The engine first connects to the live stream and holds on to the incoming
+   packets. Only then does it ask for the full book. The other way around, packets arriving between the
+   two steps would be lost.
+2. **Merge.** Packets already included in the full book are skipped; the rest are applied in order.
+3. **Check.** For every packet, the update numbers must follow on from the previous packet, and the best
+   bid must be below the best ask. If either check fails, the book is discarded and the engine goes back
+   to step 1.
+4. **Measure and record.** The metrics are computed and the row is placed in a queue. A separate thread
+   writes to disk, so a slow disk does not hold up the live stream.
 
-Öne çıkan tasarım kararları:
+Main design decisions:
 
-- **Fiyatlar ondalıklı değil, tam sayı.** Ondalıklı sayılar `0.1 + 0.2` gibi işlemlerde küçük hatalar
-  yapar. Defterde aynı fiyatın iki ayrı kademe gibi görünmesine yol açabilecek bu hata baştan engellenir.
-- **Dosyalar 5 dakikada bir kapatılır.** Bir Parquet dosyası kapatılmadan okunamaz. Kısa parçalar,
-  ani bir çökmede kaybı en fazla son 5 dakikayla sınırlar.
-- **Yarım dosya hiçbir zaman `.parquet` adını almaz.** Dosya `.tmp` adıyla yazılır, diske işlendiği
-  kesinleşince yeniden adlandırılır.
+- **Prices are whole numbers, not decimals.** Floating-point numbers introduce tiny errors (`0.1 + 0.2`
+  is not exactly `0.3`), which could make one price look like two different levels. Whole numbers rule
+  that out.
+- **A file is finished every 5 minutes.** A Parquet file cannot be read until it is finished. Short
+  files limit what a sudden crash can lose to about the last 5 minutes.
+- **An unfinished file never gets the `.parquet` name.** Files are written as `.tmp` and renamed only
+  once their contents are safely on disk.
 
-## Bir şey ters giderse
+## When something goes wrong
 
-| Durum | Motorun davranışı |
+| Situation | What the engine does |
 | :--- | :--- |
-| Paket kaybı, bozuk veri, tutarsız defter | Defteri atar, yeniden bağlanıp baştan kurar |
-| Bağlantı kopması | 1, 2, 4 … en fazla 30 saniye arayla yeniden dener |
-| Bağlantı açık ama 15 saniye veri yok | Bayat defteri göstermez, yeniden bağlanır |
-| Borsa "çok fazla istek" derse (HTTP 429/418) | Borsanın bildirdiği süre kadar bekler (429'da en fazla 5 dakika) |
-| `Ctrl+C` veya `docker stop` | Bütün kayıtları diske yazar, `0` koduyla çıkar |
-| Disk dolu veya klasöre yazılamıyor | Hatayı yazar, `1` koduyla çıkar; kayıt yapmadan çalışmayı sürdürmez |
-| Süreç aniden ölürse | En fazla son 5 dakika kaybolur, kapatılmış dosyalar sağlam kalır |
-| Aynı klasörde ikinci motor açılırsa | İkincisi açık bir hata mesajıyla başlamaz |
+| Lost packet, malformed data or inconsistent book | Discards the book, reconnects and rebuilds it |
+| Connection drops | Retries after 1, 2, 4 … up to 30 seconds |
+| Connected, but no data for 15 seconds | Stops showing the outdated book and reconnects |
+| Exchange reports too many requests (HTTP 429/418) | Waits as long as the exchange asks (at most 5 minutes for 429) |
+| `Ctrl+C` or `docker stop` | Saves all records and exits with code `0` |
+| Disk full or folder not writable | Prints the error and exits with code `1` instead of running without recording |
+| Process is killed | Loses about the last 5 minutes at most; finished files stay intact |
+| A second engine is started on the same folder | The second one refuses to start and says why |
 
-## Testler
+## Tests
 
 ```bash
 cargo test
@@ -165,52 +174,55 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-72 otomatik test vardır. Bir bölümü motoru bilgisayarda çalışan sahte bir borsaya bağlar; kopma, bozuk
-paket, sessiz bağlantı ve istek sınırı gibi durumları internete çıkmadan dener.
+There are 72 automated tests. Some of them connect the engine to a fake exchange running on the same
+machine, to try out disconnects, malformed packets, silent connections and request limits without using
+the internet.
 
-### Canlı karşılaştırma
+### Live comparison
 
-27 Aralık 2026'da motor 6,5 dakika canlı çalıştırıldı. Aynı anda ayrı bir Python betiği borsanın
-gönderdiği ham paketleri kaydetti; sonra iki kayıt karşılaştırıldı.
+On 27 December 2026 the engine ran live for 6.5 minutes. At the same time, a separate Python script
+recorded the raw packets sent by the exchange, and the two recordings were then compared.
 
-| Ölçüm | Sonuç |
+| Check | Result |
 | :--- | :--- |
-| Kaydedilen paket | 3.805 |
-| Eksik veya fazla paket | 0 |
-| İlk 5 kademe, denge ve OFI (Python'da baştan hesaplanan 3.570 satırla) | 0 fark |
-| Yeniden bağlanma / düşen kayıt | 0 / 0 |
-| İşlem süresi (p50 / p95 / p99) | 64 / 186 / 409 µs |
-| Bellek kullanımı | yaklaşık 13 MB |
+| Packets recorded | 3,805 |
+| Missing or extra packets | 0 |
+| Top 5 levels, balance and OFI, against 3,570 rows recomputed in Python | 0 differences |
+| Reconnects / dropped records | 0 / 0 |
+| Processing time (p50 / p95 / p99) | 64 / 186 / 409 µs |
+| Memory use | about 13 MB |
 
-Süreler bir dizüstü bilgisayarda (WSL2) ölçülmüştür. Paketin ağda geçirdiği zamanı içermez.
+Times were measured on a laptop (WSL2) and do not include network delay.
 
-48 saatlik kesintisiz çalışma testi henüz yapılmadı; sonucu buraya eklenecek.
+A 48-hour non-stop test has not been done yet; its result will be added here.
 
-## Proje yapısı
+## Project layout
 
-| Dosya | Görevi |
+| File | Purpose |
 | :--- | :--- |
-| `src/main.rs` | Bağlantı, yeniden deneme, kapanış ve ekrana yazma |
-| `src/sync.rs` | Tam defter ile canlı akışı birleştirme, sıra denetimi |
-| `src/book.rs` | Bellekteki emir defteri |
-| `src/parser.rs` | Gelen metni hatasız tam sayıya çevirme |
-| `src/metrics.rs` | Denge, emir akışı ve gecikme hesapları |
-| `src/storage.rs` | Parquet yazıcısı |
-| `src/session_tests.rs` | Sahte borsaya karşı oturum testleri |
-| `examples/inspect_parquet.rs` | Kayıt dosyalarını denetleme aracı |
+| `src/main.rs` | Connection, retries, shutdown and console output |
+| `src/sync.rs` | Merging the full book with the live stream, sequence checks |
+| `src/book.rs` | The order book in memory |
+| `src/parser.rs` | Converting incoming text to exact whole numbers |
+| `src/metrics.rs` | Balance, order flow and latency calculations |
+| `src/storage.rs` | Parquet writer |
+| `src/session_tests.rs` | Session tests against the fake exchange |
+| `examples/inspect_parquet.rs` | Tool that checks recorded files |
 
-## Bilinen sınırlar
+## Known limits
 
-- **Yalnızca BTCUSDT.** Parite ve ondalık basamak sayıları kodda sabittir.
-- **Uzak kademeler başta eksik olabilir.** Binance defterin tamamını değil, iki tarafın en yakın
-  1.000'er kademesini verir. Daha uzaktakiler ancak değiştikçe öğrenilir. Fiyat kısa sürede çok
-  uzaklaşırsa, o bölgede hiç değişmemiş bir kademe defterde eksik kalabilir.
-- **Zaman için borsanın saatini kullanın.** Dosyalar bilgisayarın saatine göre bölünür; o saat kaymışsa
-  sınırdaki birkaç satır komşu dosyada olabilir. Analizde `exchange_event_ts_ms` esas alınmalıdır.
-- **Paket içi hareketler görünmez.** Borsa değişiklikleri 100 milisaniyede bir toplu gönderir.
-- **Docker dışında yeniden başlatan yoktur.** Disk hatasında süreç kapanır; Docker onu yeniden başlatır,
-  `cargo run` başlatmaz.
+- **BTCUSDT only.** The symbol and its number of decimal places are fixed in the code.
+- **Distant levels may be missing at first.** Binance does not provide the whole book, only the nearest
+  1,000 levels on each side. Levels further away become known only when they change. If the price moves
+  far in a short time, a level there that has not changed can be missing from the book.
+- **Use the exchange's clock for analysis.** Files are split by this computer's clock. If that clock is
+  off, a few rows around the hour can end up in the neighbouring file, so rely on
+  `exchange_event_ts_ms`.
+- **Changes inside a packet are not visible.** The exchange groups changes into one packet every
+  100 milliseconds.
+- **Outside Docker, nothing restarts the engine.** After a disk error the process exits. Docker starts
+  it again; `cargo run` does not.
 
-## Lisans
+## License
 
 [MIT](LICENSE)

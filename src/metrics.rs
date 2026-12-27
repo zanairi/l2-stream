@@ -318,18 +318,20 @@ mod tests {
         book.update_ask(1_010, 100);
         assert_eq!(tracker.update(&book), None);
 
-        // Tek adımda hem best_bid iyileşir (+60) hem best_ask daralır (ask_flow=+25) -> OFI = 60 - 25 = +35
+        // In one step best_bid improves (+60) and best_ask moves down (ask_flow=+25):
+        // OFI = 60 - 25 = +35
         book.update_bid(1_002, 60);
         book.update_ask(1_008, 25);
         assert_eq!(tracker.update(&book), Some(35));
 
-        // Tek adımda best_bid miktarı artar (+30) ve best_ask tükenip yukarı kayar (ask_flow=-25) -> OFI = 30 - (-25) = +55
+        // In one step best_bid grows (+30) and best_ask is used up and moves up (ask_flow=-25):
+        // OFI = 30 - (-25) = +55
         book.update_bid(1_002, 90);
         book.update_ask(1_008, 0);
         assert_eq!(tracker.update(&book), Some(55));
         assert_eq!(tracker.last_ofi(), Some(55));
 
-        // Pencere toplamı sıfırdan farklı birikmeli (35 + 55 = 90) ve okunduktan sonra sıfırlanmalı
+        // The window sum must add up to a non-zero value (35 + 55 = 90) and reset once read
         assert_eq!(tracker.take_window_sum(), 90);
         assert_eq!(tracker.take_window_sum(), 0);
     }

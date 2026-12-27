@@ -53,7 +53,7 @@ impl fmt::Display for ResyncReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BufferOverflow { max_size } => {
-                write!(f, "Tampon üst sınırına ulaştı ({max_size} paket)")
+                write!(f, "buffer limit reached ({max_size} packets)")
             }
             Self::BridgeOverflow {
                 snapshot_id,
@@ -61,7 +61,7 @@ impl fmt::Display for ResyncReason {
             } => {
                 write!(
                     f,
-                    "Köprü bekleme sınırı aşıldı (snapshot lastUpdateId={snapshot_id}, atlanan={max_skipped})"
+                    "no bridging packet arrived (snapshot lastUpdateId={snapshot_id}, skipped={max_skipped})"
                 )
             }
             Self::StaleSnapshot {
@@ -70,7 +70,7 @@ impl fmt::Display for ResyncReason {
             } => {
                 write!(
                     f,
-                    "Bayat snapshot: ilk delta (U={first_event_u}) snapshot lastUpdateId ({snapshot_id}) ile köprülenemedi"
+                    "stale snapshot: first delta (U={first_event_u}) does not connect to snapshot lastUpdateId ({snapshot_id})"
                 )
             }
             Self::SequenceGap {
@@ -79,7 +79,7 @@ impl fmt::Display for ResyncReason {
             } => {
                 write!(
                     f,
-                    "Sequence Gap: beklenen pu={expected_pu}, gelen pu={actual_pu}"
+                    "sequence gap: expected pu={expected_pu}, got pu={actual_pu}"
                 )
             }
             Self::InvalidSequenceOrder {
@@ -89,22 +89,22 @@ impl fmt::Display for ResyncReason {
             } => {
                 write!(
                     f,
-                    "Geçersiz sıra numarası monotonluğu: last_u={last_u:?}, U={first_u}, u={final_u}"
+                    "update IDs are not increasing: last_u={last_u:?}, U={first_u}, u={final_u}"
                 )
             }
             Self::InvalidMessageMeta { event_type, symbol } => {
                 write!(
                     f,
-                    "Beklenmeyen WebSocket mesaj başlığı: e={event_type}, s={symbol}"
+                    "unexpected WebSocket message header: e={event_type}, s={symbol}"
                 )
             }
             Self::CrossedOrEmptyBook { best_bid, best_ask } => {
                 write!(
                     f,
-                    "Çapraz veya boş defter ihlali: best_bid={best_bid:?}, best_ask={best_ask:?}"
+                    "crossed or empty book: best_bid={best_bid:?}, best_ask={best_ask:?}"
                 )
             }
-            Self::ParseError(e) => write!(f, "Veri ayrıştırma hatası: {e}"),
+            Self::ParseError(e) => write!(f, "could not parse data: {e}"),
         }
     }
 }
@@ -165,7 +165,7 @@ impl OrderBookSyncer {
         self.buffer.len()
     }
 
-    /// Bir delta paketini işler. `NeedsResync` durumundan yalnızca `reset` ile çıkılır.
+    /// Processes one delta packet. Only `reset` leaves the `NeedsResync` state.
     pub fn on_delta(&mut self, event: RawDepthUpdate) -> &SyncState {
         if let Err(reason) = self.advance(event) {
             self.fail(reason);
@@ -173,7 +173,7 @@ impl OrderBookSyncer {
         &self.state
     }
 
-    /// Snapshot'ı tampondaki deltalarla birleştirir; `Buffering` dışında etkisizdir.
+    /// Merges the snapshot with the buffered deltas; does nothing outside `Buffering`.
     pub fn apply_snapshot(&mut self, snapshot: &DepthSnapshot) -> &SyncState {
         if matches!(self.state, SyncState::Buffering) {
             match self.replay_buffer(snapshot) {
@@ -184,7 +184,7 @@ impl OrderBookSyncer {
         &self.state
     }
 
-    /// Hatalı veriyle devam edilmez: defter ve tampon boşaltılır.
+    /// Never continues with bad data: the book and the buffer are cleared.
     fn fail(&mut self, reason: ResyncReason) {
         self.reset();
         self.state = SyncState::NeedsResync(reason);
@@ -248,14 +248,14 @@ impl OrderBookSyncer {
             let level = parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS)?;
             book.update_ask(level.price, level.qty);
         }
-        // Ham snapshot tek başına geçerli olmalı: tampondaki deltalar boş veya çapraz bir
-        // snapshot'ı maskeleyip eksik defteri Synced gösterebilir.
+        // The raw snapshot must be valid on its own: buffered deltas could hide an empty or crossed
+        // snapshot and make an incomplete book look Synced.
         check_book(&book)?;
 
         let mut last_u = None;
         for event in std::mem::take(&mut self.buffer) {
             match last_u {
-                // Snapshot'ın zaten içerdiği eski paketler
+                // Old packets the snapshot already includes
                 None if event.final_update_id < snapshot_id => continue,
                 None => check_bridge(&event, snapshot_id)?,
                 Some(last_u) => check_next(&event, last_u)?,
@@ -268,7 +268,7 @@ impl OrderBookSyncer {
         self.book = book;
         Ok(match last_u {
             Some(last_u) => SyncState::Synced { last_u },
-            // Snapshot tampondan daha yeni: yoldaki köprü paketi beklenir
+            // The snapshot is newer than the buffer: wait for the bridging packet
             None => SyncState::AwaitingBridge { snapshot_id },
         })
     }
@@ -284,8 +284,9 @@ fn check_book(book: &OrderBook) -> Result<(), ResyncReason> {
     }
 }
 
-/// Snapshot'a bağlanan ilk paket. Sıra numaraları diğer paritelerle paylaşıldığından `U`,
-/// snapshot'tan büyük olabilir; arada kayıp olmadığını `pu <= lastUpdateId` gösterir.
+/// Checks the first packet that connects to the snapshot. Update IDs are shared with other
+/// symbols, so `U` may be greater than the snapshot ID; `pu <= lastUpdateId` is what proves
+/// that nothing was lost.
 fn check_bridge(event: &RawDepthUpdate, snapshot_id: u64) -> Result<(), ResyncReason> {
     if event.first_update_id > event.final_update_id {
         return Err(ResyncReason::InvalidSequenceOrder {
@@ -303,7 +304,7 @@ fn check_bridge(event: &RawDepthUpdate, snapshot_id: u64) -> Result<(), ResyncRe
     Ok(())
 }
 
-/// Sonraki her paket, bir öncekinin bittiği yerden devam etmelidir.
+/// Every later packet must continue exactly where the previous one ended.
 fn check_next(event: &RawDepthUpdate, last_u: u64) -> Result<(), ResyncReason> {
     if event.prev_final_update_id != last_u {
         return Err(ResyncReason::SequenceGap {
@@ -527,17 +528,17 @@ mod tests {
     #[test]
     fn awaits_bridge_when_snapshot_is_newer_than_buffer() {
         let mut syncer = OrderBookSyncer::with_default_buffer();
-        // Tamponda sadece eski paket var (u=99)
+        // The buffer only holds an old packet (u=99)
         syncer.on_delta(make_delta(90, 99, 89, &[("44999.00", "1.000")], &[]));
 
-        // Snapshot daha yeni (105) -> tampon boşalır ve AwaitingBridge durumuna geçer
+        // The snapshot is newer (105) -> the buffer empties and the state becomes AwaitingBridge
         let snap = make_snapshot(105, &[("45000.00", "1.000")], &[("45000.20", "1.000")]);
         assert_eq!(
             *syncer.apply_snapshot(&snap),
             SyncState::AwaitingBridge { snapshot_id: 105 }
         );
 
-        // Yoldaki köprü paketi gelir (100 <= 105 <= 110) -> kopmadan Synced!
+        // The bridging packet arrives (100 <= 105 <= 110) -> Synced without reconnecting
         let state = syncer.on_delta(make_delta(100, 110, 99, &[("45000.10", "2.000")], &[]));
         assert_eq!(*state, SyncState::Synced { last_u: 110 });
         assert_eq!(syncer.book().spread(), Some(10));
@@ -554,7 +555,7 @@ mod tests {
             SyncState::AwaitingBridge { snapshot_id: 105 }
         );
 
-        // Gelen sonraki paket 105'i atlamış (pu=119 > 105) -> StaleSnapshot!
+        // The next packet skipped 105 (pu=119 > 105) -> StaleSnapshot
         let state = syncer.on_delta(make_delta(120, 130, 119, &[], &[]));
         assert_eq!(
             *state,
@@ -610,7 +611,7 @@ mod tests {
 
     #[test]
     fn bridges_futures_shard_gap_when_pu_at_or_below_snapshot_id() {
-        // 1) Tampon üzerinden köprüleme: pu (100) <= lastUpdateId (103) < U (108)
+        // 1) Bridging through the buffer: pu (100) <= lastUpdateId (103) < U (108)
         let mut syncer = OrderBookSyncer::with_default_buffer();
         syncer.on_delta(make_delta(90, 100, 85, &[], &[]));
         syncer.on_delta(make_delta(108, 112, 100, &[("45000.05", "2.500")], &[]));
@@ -622,7 +623,7 @@ mod tests {
         );
         assert_eq!(syncer.book().spread(), Some(5));
 
-        // 2) AwaitingBridge üzerinden köprüleme: pu (105) == lastUpdateId (105) < U (110)
+        // 2) Bridging through AwaitingBridge: pu (105) == lastUpdateId (105) < U (110)
         syncer.reset();
         syncer.on_delta(make_delta(90, 99, 85, &[], &[]));
         let newer_snap = make_snapshot(105, &[("45000.00", "1.000")], &[("45000.20", "1.000")]);
@@ -637,7 +638,7 @@ mod tests {
 
     #[test]
     fn rejects_non_monotonic_sequence_and_invalid_meta_and_bridge_overflow() {
-        // Synced akışta pu == last_u olsa bile U <= last_u veya u < U reddedilmeli
+        // In a Synced stream, U <= last_u or u < U must be rejected even if pu == last_u
         let mut syncer = OrderBookSyncer::new(2);
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
         let snap = make_snapshot(102, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
@@ -656,7 +657,7 @@ mod tests {
             })
         );
 
-        // AwaitingBridge girişinde bozuk/çapraz snapshot anında reddedilmeli
+        // A crossed snapshot must be rejected at once, before entering AwaitingBridge
         syncer.reset();
         let crossed_snap = make_snapshot(200, &[("45001.00", "1.000")], &[("45000.00", "1.000")]);
         assert_eq!(
@@ -667,7 +668,7 @@ mod tests {
             })
         );
 
-        // AwaitingBridge içinde u < snapshot_id atlama sınırı aşılırsa BridgeOverflow tetiklenmeli
+        // Skipping too many u < snapshot_id packets in AwaitingBridge must trigger BridgeOverflow
         syncer.reset();
         let valid_snap = make_snapshot(200, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
         assert_eq!(
@@ -690,7 +691,7 @@ mod tests {
             })
         );
 
-        // Yanlış sembol veya olay tipi reddedilmeli
+        // A wrong symbol or event type must be rejected
         syncer.reset();
         let mut wrong_symbol = make_delta(100, 105, 99, &[], &[]);
         wrong_symbol.symbol = "ETHUSDT".to_string();
@@ -734,7 +735,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_or_crossed_snapshot_even_if_buffered_delta_masks_it() {
-        // Delta tek başına iki tarafı da doldurur; boş snapshot yine de reddedilmeli.
+        // The delta fills both sides by itself; an empty snapshot must still be rejected.
         for (bids, asks) in [(&[][..], &[][..]), (BID, &[]), (&[], ASK)] {
             let mut syncer = OrderBookSyncer::with_default_buffer();
             syncer.on_delta(make_delta(100, 105, 99, BID, ASK));
@@ -748,7 +749,7 @@ mod tests {
             );
         }
 
-        // Çapraz kademeyi silen delta, çapraz snapshot'ı geçerli kılmamalı.
+        // A delta that deletes the crossed level must not make a crossed snapshot valid.
         let mut syncer = OrderBookSyncer::with_default_buffer();
         syncer.on_delta(make_delta(100, 105, 99, &[("45001.00", "0.000")], &[]));
         let crossed = make_snapshot(102, &[("45000.00", "1.000"), ("45001.00", "1.000")], ASK);
@@ -767,7 +768,7 @@ mod tests {
         let bad: &[(&str, &str)] = &[("45000.001", "1.000")];
         let expected = || ResyncReason::ParseError(ParseFixedError::TooManyDecimals);
 
-        // Snapshot satırları: tek bozuk satır sessizce atlanmamalı.
+        // Snapshot rows: a single bad row must not be skipped silently.
         let mixed: &[(&str, &str)] = &[("45000.00", "1.000"), ("45000.001", "1.000")];
         for (bids, asks) in [(mixed, ASK), (BID, mixed)] {
             let mut syncer = OrderBookSyncer::with_default_buffer();
@@ -776,7 +777,7 @@ mod tests {
             assert_rejected(&syncer, expected());
         }
 
-        // Tampon tekrarı: köprü paketi ve ondan sonraki paket.
+        // Buffer replay: the bridging packet and the one after it.
         let mut syncer = OrderBookSyncer::with_default_buffer();
         syncer.on_delta(make_delta(100, 105, 99, bad, &[]));
         syncer.on_delta(make_delta(106, 110, 105, &[], &[]));
@@ -790,7 +791,7 @@ mod tests {
         syncer.apply_snapshot(&make_snapshot(102, BID, ASK));
         assert_rejected(&syncer, expected());
 
-        // Canlı akış: köprü beklerken ve Synced iken.
+        // Live stream: while waiting for the bridge and while Synced.
         let mut syncer = awaiting_bridge_at_105();
         syncer.on_delta(make_delta(106, 110, 105, bad, &[]));
         assert_rejected(&syncer, expected());
@@ -802,7 +803,7 @@ mod tests {
 
     #[test]
     fn each_monotonicity_condition_is_enforced_on_its_own() {
-        // (U, u): yalnızca U <= last_u ihlali, ardından yalnızca u < U ihlali. pu hep doğru.
+        // (U, u): first only U <= last_u is violated, then only u < U. pu is always correct.
         for (first_u, final_u) in [(105, 110), (110, 108)] {
             let expected = || ResyncReason::InvalidSequenceOrder {
                 last_u: Some(105),
@@ -820,7 +821,7 @@ mod tests {
             assert_rejected(&syncer, expected());
         }
 
-        // Köprü paketinde U > u: hem tampondan hem AwaitingBridge üzerinden.
+        // Bridging packet with U > u: both from the buffer and through AwaitingBridge.
         let expected = || ResyncReason::InvalidSequenceOrder {
             last_u: None,
             first_u: 120,
@@ -839,7 +840,7 @@ mod tests {
     #[test]
     fn accepts_exact_boundary_update_ids() {
         // (U, u, pu), snapshot lastUpdateId = 105:
-        // u == lastUpdateId | pu == lastUpdateId ve tek kimlikli paket (U == u)
+        // u == lastUpdateId | pu == lastUpdateId and a packet with a single ID (U == u)
         for (first_u, final_u, pu) in [(100, 105, 99), (106, 106, 105)] {
             let mut buffered = OrderBookSyncer::with_default_buffer();
             buffered.on_delta(make_delta(first_u, final_u, pu, &[], &[]));
@@ -850,14 +851,14 @@ mod tests {
 
             for mut syncer in [buffered, bridged] {
                 assert_eq!(*syncer.state(), SyncState::Synced { last_u: final_u });
-                // Synced akışta da U == u geçerlidir.
+                // U == u is also valid in a Synced stream.
                 let next = final_u + 1;
                 syncer.on_delta(make_delta(next, next, final_u, &[], &[]));
                 assert_eq!(*syncer.state(), SyncState::Synced { last_u: next });
             }
         }
 
-        // Tampon tekrarındaki ikinci pakette de U == u geçerlidir.
+        // U == u is also valid for the second packet of a buffer replay.
         let mut syncer = OrderBookSyncer::with_default_buffer();
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
         syncer.on_delta(make_delta(106, 106, 105, &[], &[]));

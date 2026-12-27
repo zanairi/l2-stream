@@ -1,4 +1,4 @@
-//! `run_session`'ı 127.0.0.1 üzerindeki sahte borsaya karşı çalıştıran testler. Dış ağa çıkmaz.
+//! Tests that run `run_session` against a fake exchange on 127.0.0.1. No external network access.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use super::*;
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 type Ws = WebSocketStream<TcpStream>;
 
-// Watchdog'u sınamayan testlerde yavaş makinede yanlış tetiklenmeyecek kadar uzun.
+// For tests that do not check the watchdog: long enough not to fire by accident on a slow machine.
 const RELAXED_READ_TIMEOUT: Duration = Duration::from_secs(8);
 const SHORT_READ_TIMEOUT: Duration = Duration::from_millis(400);
 const HARD_LIMIT: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ struct Engine {
     storage: Option<StorageHandle>,
     health_ticker: Interval,
     shutdown_rx: watch::Receiver<bool>,
-    // Düşürülürse wait_for_shutdown kapanış sinyali almış gibi döner.
+    // If this were dropped, wait_for_shutdown would return as if a shutdown had been requested.
     shutdown_tx: watch::Sender<bool>,
     read_timeout: Duration,
     min_stable_sync: Duration,
@@ -81,7 +81,7 @@ impl Engine {
         ws_url: &str,
         snapshot_url: &str,
     ) -> Result<SessionControl, Box<dyn Error + Send + Sync>> {
-        let storage = self.storage.as_ref().ok_or("storage kapalı")?;
+        let storage = self.storage.as_ref().ok_or("storage is closed")?;
         let mut ctx = RuntimeContext {
             ws_url,
             snapshot_url,
@@ -104,7 +104,7 @@ impl Engine {
         );
         timeout(HARD_LIMIT, session)
             .await
-            .map_err(|_| "oturum sonlanmadı (watchdog çalışmıyor olabilir)".into())
+            .map_err(|_| "the session did not end (the watchdog may not be working)".into())
     }
 
     async fn run(
@@ -114,8 +114,8 @@ impl Engine {
     ) -> Result<SessionOutcome, Box<dyn Error + Send + Sync>> {
         match self.run_control(ws_url, snapshot_url).await? {
             SessionControl::Resync(outcome) => Ok(outcome),
-            SessionControl::Shutdown => Err("beklenmeyen Shutdown".into()),
-            SessionControl::WriterDead => Err("beklenmeyen WriterDead".into()),
+            SessionControl::Shutdown => Err("unexpected Shutdown".into()),
+            SessionControl::WriterDead => Err("unexpected WriterDead".into()),
         }
     }
 
@@ -129,13 +129,13 @@ impl Engine {
             session_no: 1,
             resync_epoch: 1,
             processed_msgs: &mut self.processed_msgs,
-            storage: self.storage.as_ref().ok_or("storage kapalı")?,
+            storage: self.storage.as_ref().ok_or("storage is closed")?,
             health_ticker: &mut self.health_ticker,
             shutdown_rx: &mut self.shutdown_rx,
         };
         timeout(HARD_LIMIT, wait_before_retry(wait, &self.latency, &mut ctx))
             .await
-            .map_err(|_| "bekleme sonlanmadı".into())
+            .map_err(|_| "the wait did not end".into())
     }
 }
 
@@ -162,7 +162,7 @@ fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
     )
 }
 
-/// Her bağlantıya aynı HTTP yanıtını verir; yanıt yazıldıkça `served` bildirilir.
+/// Gives every connection the same HTTP response and notifies `served` after each one.
 fn spawn_http(listener: TcpListener, response: String) -> Arc<Notify> {
     let served = Arc::new(Notify::new());
     let notify = Arc::clone(&served);
@@ -184,7 +184,7 @@ fn spawn_http(listener: TcpListener, response: String) -> Arc<Notify> {
     served
 }
 
-/// `n`. delta: pu = 100 + 10n, U = pu + 1, u = pu + 10. İlk paket SNAPSHOT_ID'yi köprüler.
+/// Delta number `n`: pu = 100 + 10n, U = pu + 1, u = pu + 10. The first one bridges SNAPSHOT_ID.
 fn delta(n: u64, bid: &str, ask: &str, qty: &str) -> Message {
     let pu = 100 + 10 * n;
     Message::text(format!(
@@ -201,7 +201,7 @@ fn snapshot(last_update_id: u64, bid: &str, ask: &str) -> String {
     http_response("200 OK", "", &body)
 }
 
-/// Bağlantıyı kabul eder, iki delta yollar, snapshot verildikten sonra motorun onu işlemesini bekler.
+/// Accepts the connection, sends two deltas, then gives the engine time to process the snapshot.
 async fn accept_and_prime(
     listener: &TcpListener,
     served: &Notify,
@@ -225,7 +225,7 @@ async fn watchdog_fires_when_only_control_frames_arrive() -> TestResult {
 
     tokio::spawn(async move {
         let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
-        // Depth durdu; yalnızca kontrol ve ikili çerçeveler, zaman aşımından sık geliyor.
+        // Depth has stopped; only control and binary frames arrive, more often than the timeout.
         loop {
             ws.send(Message::Ping(vec![1].into())).await?;
             ws.send(Message::Binary(vec![0].into())).await?;
@@ -238,11 +238,11 @@ async fn watchdog_fires_when_only_control_frames_arrive() -> TestResult {
 
     let mut engine = Engine::new()?;
     engine.read_timeout = SHORT_READ_TIMEOUT;
-    // Sessizlik (400 ms) tek başına bu eşiği aşar; yine de kararlı süreye sayılmamalı.
+    // The silence (400 ms) alone exceeds this threshold, yet must not count as stable time.
     engine.min_stable_sync = SHORT_READ_TIMEOUT / 2;
     let outcome = engine.run(&ws_url, &rest_url).await?;
     assert!(
-        outcome.reason.contains("depth paketi gelmedi"),
+        outcome.reason.contains("no depth packet"),
         "{}",
         outcome.reason
     );
@@ -255,7 +255,7 @@ async fn watchdog_fires_when_only_control_frames_arrive() -> TestResult {
 async fn resync_starts_with_clean_ofi_and_latency_skips_unsynced_packets() -> TestResult {
     let mut engine = Engine::new()?;
 
-    // 1. oturum: snapshot tampondaki ilk delta ile köprülenir, ardından 5 canlı paket gelir.
+    // Session 1: the first buffered delta bridges the snapshot, then 5 live packets arrive.
     let (ws_listener, ws_url) = bind("ws").await?;
     let (rest_listener, rest_url) = bind("http").await?;
     let served = spawn_http(rest_listener, snapshot(SNAPSHOT_ID, "45000.00", "45000.10"));
@@ -265,13 +265,13 @@ async fn resync_starts_with_clean_ofi_and_latency_skips_unsynced_packets() -> Te
             ws.send(delta(n, "45000.00", "45000.10", "2.000")).await?;
         }
         ws.send(Message::Close(None)).await?;
-        // Motor Close'u okumadan bağlantı düşmesin.
+        // Keep the connection open until the engine has read the Close frame.
         while let Some(Ok(_)) = ws.next().await {}
         TestResult::Ok(())
     });
     let outcome = engine.run(&ws_url, &rest_url).await?;
     assert!(
-        outcome.reason.contains("Borsa bağlantıyı kapattı"),
+        outcome.reason.contains("Exchange closed the connection"),
         "{}",
         outcome.reason
     );
@@ -284,7 +284,8 @@ async fn resync_starts_with_clean_ofi_and_latency_skips_unsynced_packets() -> Te
     );
     assert!(engine.ofi.last_ofi().is_some());
 
-    // 2. oturum: fiyat 1.000 $ yukarıda ve snapshot (125) tampondaki son u'dan (120) yeni; köprü üçüncü delta.
+    // Session 2: the price is $1,000 higher and the snapshot (125) is newer than the last
+    // buffered u (120); the third delta is the bridge.
     let (ws_listener, ws_url) = bind("ws").await?;
     let (rest_listener, rest_url) = bind("http").await?;
     let served = spawn_http(rest_listener, snapshot(125, "46000.00", "46000.10"));
@@ -297,10 +298,10 @@ async fn resync_starts_with_clean_ofi_and_latency_skips_unsynced_packets() -> Te
     });
     engine.run(&ws_url, &rest_url).await?;
     assert_eq!(*engine.syncer.state(), SyncState::Synced { last_u: 130 });
-    // Kopma öncesi 45.000 seviyesiyle kıyaslanmış sahte bir OFI üretilmemeli.
+    // There must be no false OFI from comparing with the 45,000 level before the disconnect.
     assert_eq!(engine.ofi.last_ofi(), None);
     assert_eq!(engine.ofi.take_window_sum(), 0);
-    // Köprü paketi gecikme penceresine girmemeli.
+    // The bridging packet must not enter the latency window.
     assert_eq!(engine.latency.total_recorded(), first_session_samples);
     Ok(())
 }
@@ -334,12 +335,12 @@ async fn rest_ban_propagates_full_retry_after() -> TestResult {
         (
             "418 I'm a teapot",
             259_200,
-            "HTTP 418 IP geçici yasağı (bekleme=259200s)",
+            "HTTP 418 temporary IP ban (wait=259200s)",
         ),
         (
             "429 Too Many Requests",
             MAX_429_WAIT_SECS,
-            "HTTP 429 Rate Limit aşıldı (bekleme=300s)",
+            "HTTP 429 rate limit exceeded (wait=300s)",
         ),
     ] {
         let (ws_listener, ws_url) = bind("ws").await?;
@@ -376,7 +377,7 @@ async fn websocket_handshake_rejection_honors_retry_after() -> TestResult {
         spawn_http(ws_listener, http_response(status, header, ""));
         let outcome = Engine::new()?.run(&ws_url, "http://127.0.0.1:9/").await?;
         assert!(
-            outcome.reason.contains("WebSocket bağlantı hatası"),
+            outcome.reason.contains("WebSocket connection failed"),
             "{}",
             outcome.reason
         );
@@ -391,9 +392,9 @@ async fn broken_stream_data_ends_session() -> TestResult {
     for (bad_frame, expected_reason) in [
         (
             Message::text(r#"{"code":-1,"msg":"x"}"#),
-            "Bozuk WebSocket JSON paketi",
+            "Malformed WebSocket JSON packet",
         ),
-        (gap, "Sequence Gap"),
+        (gap, "sequence gap"),
     ] {
         let (ws_listener, ws_url) = bind("ws").await?;
         let (rest_listener, rest_url) = bind("http").await?;
@@ -417,7 +418,7 @@ async fn broken_stream_data_ends_session() -> TestResult {
     Ok(())
 }
 
-/// Snapshot'ı verip `packets` canlı paket yollar, sonra bağlantıyı açık tutar.
+/// Serves the snapshot, sends `packets` live packets, then keeps the connection open.
 async fn spawn_live_exchange(packets: u64) -> Result<(String, String), std::io::Error> {
     let (ws_listener, ws_url) = bind("ws").await?;
     let (rest_listener, rest_url) = bind("http").await?;
@@ -450,7 +451,7 @@ async fn shutdown_signal_ends_synced_session_and_seals_every_row() -> TestResult
     assert!(matches!(control, SessionControl::Shutdown));
     assert!(matches!(engine.syncer.state(), SyncState::Synced { .. }));
 
-    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    let storage = engine.storage.take().ok_or("storage is closed")?;
     let telemetry = Arc::clone(storage.telemetry());
     storage.shutdown()?;
     assert!(telemetry.sealed_rows() > 0);
@@ -458,9 +459,9 @@ async fn shutdown_signal_ends_synced_session_and_seals_every_row() -> TestResult
     Ok(())
 }
 
-/// Kapanıştan sonra klasördeki tek Parquet dosyasını okur.
+/// Reads the only Parquet file in the folder after shutdown.
 fn read_sealed_file(engine: &mut Engine) -> Result<RecordBatch, Box<dyn Error + Send + Sync>> {
-    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    let storage = engine.storage.take().ok_or("storage is closed")?;
     storage.shutdown()?;
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&engine.data_dir)? {
@@ -470,7 +471,7 @@ fn read_sealed_file(engine: &mut Engine) -> Result<RecordBatch, Box<dyn Error + 
     assert_eq!(files.len(), 1, "{files:?}");
     let file = std::fs::File::open(&files[0])?;
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-    Ok(reader.next().ok_or("dosya boş")??)
+    Ok(reader.next().ok_or("the file is empty")??)
 }
 
 #[tokio::test]
@@ -480,7 +481,7 @@ async fn recorded_rows_match_the_packets_sent_by_the_exchange() -> TestResult {
     let served = spawn_http(rest_listener, snapshot(SNAPSHOT_ID, "45000.00", "45000.10"));
     tokio::spawn(async move {
         let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
-        // Alış 1 -> 3; satış 1 -> 2.5; yeni en iyi alış 45000.05 x 4
+        // Bid 1 -> 3; ask 1 -> 2.5; new best bid 45000.05 x 4
         for packet in [
             r#"{"e":"depthUpdate","E":7001,"s":"BTCUSDT","U":121,"u":130,"pu":120,"b":[["45000.00","3.000"]],"a":[]}"#,
             r#"{"e":"depthUpdate","E":7002,"s":"BTCUSDT","U":131,"u":140,"pu":130,"b":[],"a":[["45000.10","2.500"]]}"#,
@@ -528,8 +529,8 @@ async fn open_part_is_sealed_while_connected() -> TestResult {
     shutdown_after(&engine, Duration::from_millis(2_500));
     let control = engine.run_control(&ws_url, &rest_url).await?;
     assert!(matches!(control, SessionControl::Shutdown));
-    // Yazıcı kapatılmadan bakılır: mühürleyen kapanış değil, oturumdaki tick olmalı.
-    let storage = engine.storage.as_ref().ok_or("storage kapalı")?;
+    // Checked before the writer is shut down: the tick during the session must do the sealing.
+    let storage = engine.storage.as_ref().ok_or("storage is closed")?;
     assert_eq!(storage.telemetry().sealed_rows(), 3);
     Ok(())
 }
@@ -537,7 +538,7 @@ async fn open_part_is_sealed_while_connected() -> TestResult {
 #[tokio::test]
 async fn shutdown_signal_interrupts_pending_snapshot() -> TestResult {
     let (ws_listener, ws_url) = bind("ws").await?;
-    // Bağlantı kabul edilir (listen kuyruğu) ama hiç yanıt verilmez.
+    // The connection is accepted (listen queue) but never answered.
     let (_silent_rest, rest_url) = bind("http").await?;
     tokio::spawn(async move {
         let (stream, _) = ws_listener.accept().await?;
@@ -566,7 +567,7 @@ async fn retry_wait_elapses_or_yields_to_shutdown() -> TestResult {
     ));
     assert!(started.elapsed() >= Duration::from_millis(150));
 
-    // Üç günlük 418 beklemesi: sinyal gelmese HARD_LIMIT'e takılırdı.
+    // A three-day 418 wait: without the signal it would run into HARD_LIMIT.
     shutdown_after(&engine, Duration::from_millis(100));
     let ban = Duration::from_secs(MAX_418_WAIT_SECS);
     assert!(matches!(engine.wait(ban).await?, WaitEnd::Shutdown));
@@ -576,11 +577,17 @@ async fn retry_wait_elapses_or_yields_to_shutdown() -> TestResult {
 #[tokio::test]
 async fn open_part_is_sealed_while_waiting_to_reconnect() -> TestResult {
     let (ws_url, rest_url) = spawn_live_exchange(3).await?;
-    // Parça oturum sırasında değil, ancak bekleme sırasında dolsun.
+    // The part should reach its age limit during the wait, not during the session.
     let mut engine = Engine::with_part_max_age(Duration::from_millis(1_500))?;
     engine.read_timeout = SHORT_READ_TIMEOUT;
     engine.run(&ws_url, &rest_url).await?;
-    let telemetry = Arc::clone(engine.storage.as_ref().ok_or("storage kapalı")?.telemetry());
+    let telemetry = Arc::clone(
+        engine
+            .storage
+            .as_ref()
+            .ok_or("storage is closed")?
+            .telemetry(),
+    );
     assert_eq!(telemetry.sealed_rows(), 0);
 
     assert!(matches!(
@@ -600,7 +607,7 @@ async fn open_part_is_sealed_while_waiting_to_reconnect() -> TestResult {
 async fn dead_writer_ends_session_and_retry_wait() -> TestResult {
     let (ws_url, rest_url) = spawn_live_exchange(3).await?;
     let mut engine = Engine::new()?;
-    // Klasörün yerini dosya alınca yazıcı ilk kayıtta hata verir.
+    // With a file in place of the folder, the writer fails on the first record.
     std::fs::remove_dir_all(&engine.data_dir)?;
     std::fs::write(&engine.data_dir, "")?;
 
@@ -608,7 +615,7 @@ async fn dead_writer_ends_session_and_retry_wait() -> TestResult {
     assert!(matches!(control, SessionControl::WriterDead));
     let ban = Duration::from_secs(MAX_418_WAIT_SECS);
     assert!(matches!(engine.wait(ban).await?, WaitEnd::WriterDead));
-    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    let storage = engine.storage.take().ok_or("storage is closed")?;
     assert!(storage.shutdown().is_err());
     Ok(())
 }
