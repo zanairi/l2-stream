@@ -1,0 +1,581 @@
+{
+  "passed": true,
+  "run": {
+    "started_utc": "2026-12-27T06:22:57Z",
+    "commit": "b504a5ef4f236bca06f021162db93cef55180b53",
+    "engine_source_modified": false,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cpu": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
+    "cpu_count": 8,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "ended_utc": "2026-12-27T06:27:58Z"
+  },
+  "scenarios": {
+    "abrupt": {
+      "passed": true,
+      "checks": [
+        {
+          "check": "The cut was real",
+          "passed": true,
+          "measured": "connection aborted"
+        },
+        {
+          "check": "Every cut ended the session, and nothing else did",
+          "passed": true,
+          "measured": "breaks: 2, expected: 2"
+        },
+        {
+          "check": "Noticed at most 1 s after the cut",
+          "passed": true,
+          "measured": "0.0 s, 0.0 s"
+        },
+        {
+          "check": "Old book no longer shown after that",
+          "passed": true,
+          "measured": "0 times shown"
+        },
+        {
+          "check": "Waits between attempts follow 1, 2, 4 \u2026 30 s",
+          "passed": true,
+          "measured": "1; 1 s"
+        },
+        {
+          "check": "No packet missing, extra or out of order inside a session",
+          "passed": true,
+          "measured": "0 missing, 0 extra, 2,824 rows"
+        },
+        {
+          "check": "Rows match the book rebuilt from raw packets",
+          "passed": true,
+          "measured": "0 differences"
+        },
+        {
+          "check": "Rows match the exchange's own numbers in every session",
+          "passed": true,
+          "measured": "0 differences, compared 19 + 14 + 52 times"
+        },
+        {
+          "check": "Stopped cleanly with every row stored",
+          "passed": true,
+          "measured": "exit code 0, 0 dropped, 2,824 of 2,824 rows in files"
+        }
+      ],
+      "breaks": [
+        {
+          "reasons": [
+            "WebSocket read error: IO error: Software caused connection abort (os error 103)"
+          ],
+          "retry_waits_s": [
+            1
+          ],
+          "last_data_to_noticed_s": 0.07,
+          "cut_to_noticed_s": 0.0,
+          "old_book_shown_after_noticed": 0,
+          "back_online_to_recording_s": 2.38,
+          "not_recorded_s": 2.45,
+          "packets_not_recorded": 23
+        },
+        {
+          "reasons": [
+            "WebSocket read error: IO error: Software caused connection abort (os error 103)"
+          ],
+          "retry_waits_s": [
+            1
+          ],
+          "last_data_to_noticed_s": 0.09,
+          "cut_to_noticed_s": 0.0,
+          "old_book_shown_after_noticed": 0,
+          "back_online_to_recording_s": 2.26,
+          "not_recorded_s": 2.34,
+          "packets_not_recorded": 22
+        }
+      ],
+      "cut_lengths_s": [
+        0.0,
+        0.0
+      ],
+      "raw_comparison": {
+        "sessions": 3,
+        "raw_packets": 2930,
+        "raw_recorder_connections": 1,
+        "raw_sequence_gaps": 0,
+        "rows_covered_by_raw": 2824,
+        "missing_packets": 0,
+        "extra_packets": 0,
+        "packets_during_reconnects": 45,
+        "sequence_chain": {
+          "compared": 2821,
+          "different": 0,
+          "examples": []
+        },
+        "event_time": {
+          "compared": 2824,
+          "different": 0,
+          "examples": []
+        },
+        "replay_book": {
+          "compared": 2824,
+          "different": 0,
+          "examples": []
+        },
+        "replay_imbalance": {
+          "compared": 2824,
+          "different": 0,
+          "examples": []
+        },
+        "replay_ofi": {
+          "compared": 2821,
+          "different": 0,
+          "examples": []
+        },
+        "first_ofi_of_session": {
+          "compared": 3,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_comparisons_per_session": [
+          19,
+          14,
+          52
+        ],
+        "exchange_top5_stream": {
+          "compared": 30,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_rest_book": {
+          "compared": 55,
+          "different": 0,
+          "examples": []
+        },
+        "rest_books_outside_recording": 1
+      },
+      "counters": {
+        "uptime_s": 293,
+        "sessions": 3,
+        "resync_epoch": 1798352579785,
+        "processed_msgs": 2836,
+        "written_rows": 2824,
+        "sealed_rows": 2824,
+        "dropped_records": 0
+      }
+    },
+    "short-loss": {
+      "passed": true,
+      "checks": [
+        {
+          "check": "The cut was real",
+          "passed": true,
+          "measured": "0 packets arrived during it"
+        },
+        {
+          "check": "Kept the connection",
+          "passed": true,
+          "measured": "breaks: 0, expected: 0"
+        },
+        {
+          "check": "No packet missing, extra or out of order inside a session",
+          "passed": true,
+          "measured": "0 missing, 0 extra, 2,864 rows"
+        },
+        {
+          "check": "Rows match the book rebuilt from raw packets",
+          "passed": true,
+          "measured": "0 differences"
+        },
+        {
+          "check": "Rows match the exchange's own numbers in every session",
+          "passed": true,
+          "measured": "0 differences, compared 86 times"
+        },
+        {
+          "check": "Stopped cleanly with every row stored",
+          "passed": true,
+          "measured": "exit code 0, 0 dropped, 2,864 of 2,864 rows in files"
+        }
+      ],
+      "breaks": [],
+      "cut_lengths_s": [
+        5.0,
+        5.0
+      ],
+      "raw_comparison": {
+        "sessions": 1,
+        "raw_packets": 2930,
+        "raw_recorder_connections": 1,
+        "raw_sequence_gaps": 0,
+        "rows_covered_by_raw": 2864,
+        "missing_packets": 0,
+        "extra_packets": 0,
+        "packets_during_reconnects": 0,
+        "sequence_chain": {
+          "compared": 2863,
+          "different": 0,
+          "examples": []
+        },
+        "event_time": {
+          "compared": 2864,
+          "different": 0,
+          "examples": []
+        },
+        "replay_book": {
+          "compared": 2864,
+          "different": 0,
+          "examples": []
+        },
+        "replay_imbalance": {
+          "compared": 2864,
+          "different": 0,
+          "examples": []
+        },
+        "replay_ofi": {
+          "compared": 2863,
+          "different": 0,
+          "examples": []
+        },
+        "first_ofi_of_session": {
+          "compared": 1,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_comparisons_per_session": [
+          86
+        ],
+        "exchange_top5_stream": {
+          "compared": 30,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_rest_book": {
+          "compared": 56,
+          "different": 0,
+          "examples": []
+        },
+        "rest_books_outside_recording": 1
+      },
+      "counters": {
+        "uptime_s": 293,
+        "sessions": 1,
+        "resync_epoch": 1798352580296,
+        "processed_msgs": 2868,
+        "written_rows": 2864,
+        "sealed_rows": 2864,
+        "dropped_records": 0
+      }
+    },
+    "outage-30s": {
+      "passed": true,
+      "checks": [
+        {
+          "check": "The cut was real",
+          "passed": true,
+          "measured": "0 packets arrived during it"
+        },
+        {
+          "check": "Every cut ended the session, and nothing else did",
+          "passed": true,
+          "measured": "breaks: 2, expected: 2"
+        },
+        {
+          "check": "Noticed after 15 s without data",
+          "passed": true,
+          "measured": "15.0 s, 15.0 s"
+        },
+        {
+          "check": "Old book no longer shown after that",
+          "passed": true,
+          "measured": "0 times shown"
+        },
+        {
+          "check": "Waits between attempts follow 1, 2, 4 \u2026 30 s",
+          "passed": true,
+          "measured": "1, 2, 4, 8, 16; 1, 2, 4, 8, 16 s"
+        },
+        {
+          "check": "No packet missing, extra or out of order inside a session",
+          "passed": true,
+          "measured": "0 missing, 0 extra, 1,933 rows"
+        },
+        {
+          "check": "Rows match the book rebuilt from raw packets",
+          "passed": true,
+          "measured": "0 differences"
+        },
+        {
+          "check": "Rows match the exchange's own numbers in every session",
+          "passed": true,
+          "measured": "0 differences, compared 19 + 14 + 28 times"
+        },
+        {
+          "check": "Stopped cleanly with every row stored",
+          "passed": true,
+          "measured": "exit code 0, 0 dropped, 1,933 of 1,933 rows in files"
+        }
+      ],
+      "breaks": [
+        {
+          "reasons": [
+            "no depth packet for 15s (read timeout)",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution"
+          ],
+          "retry_waits_s": [
+            1,
+            2,
+            4,
+            8,
+            16
+          ],
+          "last_data_to_noticed_s": 15.0,
+          "cut_to_noticed_s": 14.8,
+          "old_book_shown_after_noticed": 0,
+          "back_online_to_recording_s": 17.13,
+          "not_recorded_s": 47.33,
+          "packets_not_recorded": 463
+        },
+        {
+          "reasons": [
+            "no depth packet for 15s (read timeout)",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution"
+          ],
+          "retry_waits_s": [
+            1,
+            2,
+            4,
+            8,
+            16
+          ],
+          "last_data_to_noticed_s": 15.0,
+          "cut_to_noticed_s": 14.85,
+          "old_book_shown_after_noticed": 0,
+          "back_online_to_recording_s": 17.17,
+          "not_recorded_s": 47.32,
+          "packets_not_recorded": 463
+        }
+      ],
+      "cut_lengths_s": [
+        30.0,
+        30.0
+      ],
+      "raw_comparison": {
+        "sessions": 3,
+        "raw_packets": 2930,
+        "raw_recorder_connections": 1,
+        "raw_sequence_gaps": 0,
+        "rows_covered_by_raw": 1933,
+        "missing_packets": 0,
+        "extra_packets": 0,
+        "packets_during_reconnects": 926,
+        "sequence_chain": {
+          "compared": 1930,
+          "different": 0,
+          "examples": []
+        },
+        "event_time": {
+          "compared": 1933,
+          "different": 0,
+          "examples": []
+        },
+        "replay_book": {
+          "compared": 1933,
+          "different": 0,
+          "examples": []
+        },
+        "replay_imbalance": {
+          "compared": 1933,
+          "different": 0,
+          "examples": []
+        },
+        "replay_ofi": {
+          "compared": 1930,
+          "different": 0,
+          "examples": []
+        },
+        "first_ofi_of_session": {
+          "compared": 3,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_comparisons_per_session": [
+          19,
+          14,
+          28
+        ],
+        "exchange_top5_stream": {
+          "compared": 23,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_rest_book": {
+          "compared": 38,
+          "different": 0,
+          "examples": []
+        },
+        "rest_books_outside_recording": 1
+      },
+      "counters": {
+        "uptime_s": 292,
+        "sessions": 11,
+        "resync_epoch": 1798352580825,
+        "processed_msgs": 1945,
+        "written_rows": 1933,
+        "sealed_rows": 1933,
+        "dropped_records": 0
+      }
+    },
+    "outage-150s": {
+      "passed": true,
+      "checks": [
+        {
+          "check": "The cut was real",
+          "passed": true,
+          "measured": "0 packets arrived during it"
+        },
+        {
+          "check": "Every cut ended the session, and nothing else did",
+          "passed": true,
+          "measured": "breaks: 1, expected: 1"
+        },
+        {
+          "check": "Noticed after 15 s without data",
+          "passed": true,
+          "measured": "15.0 s"
+        },
+        {
+          "check": "Old book no longer shown after that",
+          "passed": true,
+          "measured": "0 times shown"
+        },
+        {
+          "check": "Waits between attempts follow 1, 2, 4 \u2026 30 s",
+          "passed": true,
+          "measured": "1, 2, 4, 8, 16, 30, 30, 30, 30 s"
+        },
+        {
+          "check": "No packet missing, extra or out of order inside a session",
+          "passed": true,
+          "measured": "0 missing, 0 extra, 1,213 rows"
+        },
+        {
+          "check": "Rows match the book rebuilt from raw packets",
+          "passed": true,
+          "measured": "0 differences"
+        },
+        {
+          "check": "Rows match the exchange's own numbers in every session",
+          "passed": true,
+          "measured": "0 differences, compared 19 + 22 times"
+        },
+        {
+          "check": "Stopped cleanly with every row stored",
+          "passed": true,
+          "measured": "exit code 0, 0 dropped, 1,213 of 1,213 rows in files"
+        }
+      ],
+      "breaks": [
+        {
+          "reasons": [
+            "no depth packet for 15s (read timeout)",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution",
+            "WebSocket connection failed: IO error: failed to lookup address information: Temporary failure in name resolution"
+          ],
+          "retry_waits_s": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            30,
+            30,
+            30,
+            30
+          ],
+          "last_data_to_noticed_s": 15.0,
+          "cut_to_noticed_s": 14.78,
+          "old_book_shown_after_noticed": 0,
+          "back_online_to_recording_s": 17.26,
+          "not_recorded_s": 167.49,
+          "packets_not_recorded": 1641
+        }
+      ],
+      "cut_lengths_s": [
+        150.0
+      ],
+      "raw_comparison": {
+        "sessions": 2,
+        "raw_packets": 2930,
+        "raw_recorder_connections": 1,
+        "raw_sequence_gaps": 0,
+        "rows_covered_by_raw": 1213,
+        "missing_packets": 0,
+        "extra_packets": 0,
+        "packets_during_reconnects": 1641,
+        "sequence_chain": {
+          "compared": 1211,
+          "different": 0,
+          "examples": []
+        },
+        "event_time": {
+          "compared": 1213,
+          "different": 0,
+          "examples": []
+        },
+        "replay_book": {
+          "compared": 1213,
+          "different": 0,
+          "examples": []
+        },
+        "replay_imbalance": {
+          "compared": 1213,
+          "different": 0,
+          "examples": []
+        },
+        "replay_ofi": {
+          "compared": 1211,
+          "different": 0,
+          "examples": []
+        },
+        "first_ofi_of_session": {
+          "compared": 2,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_comparisons_per_session": [
+          19,
+          22
+        ],
+        "exchange_top5_stream": {
+          "compared": 17,
+          "different": 0,
+          "examples": []
+        },
+        "exchange_rest_book": {
+          "compared": 24,
+          "different": 0,
+          "examples": []
+        },
+        "rest_books_outside_recording": 1
+      },
+      "counters": {
+        "uptime_s": 292,
+        "sessions": 10,
+        "resync_epoch": 1798352581356,
+        "processed_msgs": 1222,
+        "written_rows": 1213,
+        "sealed_rows": 1213,
+        "dropped_records": 0
+      }
+    }
+  }
+}

@@ -14,8 +14,10 @@ ended. If there is a gap, it discards the book and rebuilds it instead of carryi
 Data sent while the connection is down is not recovered. The break can be seen in the recording,
 because the `resync_epoch` column changes.
 
-**Status:** the longest live run checked against the exchange's raw data so far is 6.5 minutes
-([results](#live-comparison)). The engine has not been tested over days of continuous use.
+**Status:** the longest live run checked against the exchange's raw data so far is 2 hours
+([results](#live-comparison)), and recovery was tested by cutting the live connection on purpose
+([results](#connection-cuts)). The engine has not been tested over days of continuous use yet. A 48-hour
+test comes next, and its results will be added here very soon.
 
 ## What it does
 
@@ -98,8 +100,8 @@ divide prices by 100 and amounts by 1,000 to get the real values.
 | `ask_p1..5`, `ask_q1..5` | Price and amount of the top 5 sell levels |
 
 File names contain the UTC hour: `btcusdt_2026-12-27_02.parquet`, followed by
-`btcusdt_2026-12-27_02_part02.parquet` and so on within the same hour. Based on a short run, a full day
-takes about 50 MB.
+`btcusdt_2026-12-27_02_part02.parquet` and so on within the same hour. The 2-hour test run
+took 3.5 MB, which comes to about 42 MB per day.
 
 Reading the files with Python:
 
@@ -168,6 +170,10 @@ Main design decisions:
 | Process is killed | Loses up to about the last 5 minutes; files finished before that are kept |
 | A second engine is started on the same folder | The second one refuses to start and says why |
 
+The two connection rows were tried on the live exchange ([results](#connection-cuts)). Lost packets,
+malformed data and request limits were only tried against a fake exchange, because they cannot be caused
+on purpose on the real one.
+
 ## Tests
 
 ```bash
@@ -182,22 +188,50 @@ the internet.
 
 ### Live comparison
 
-On 27 December 2026 the engine ran live for 6.5 minutes. At the same time, a separate Python script
-recorded the raw packets sent by the exchange, and the two recordings were then compared.
+On 27 December 2026 the engine ran live for 2 hours. At the same time, a separate Python script recorded
+the raw messages over its own connection. Every row the engine stored was then checked against them.
 
 | Check | Result |
 | :--- | :--- |
-| Packets recorded | 3,805 |
+| Packets recorded | 70,562 |
 | Missing or extra packets | 0 |
-| Top 5 levels, balance and OFI, against 3,570 rows recomputed in Python | 0 differences |
+| Top 5 levels, balance and OFI, recomputed in Python for every row | 0 differences |
+| Top 5 levels, against 1,359 full books fetched from the exchange during the run | 0 differences |
+| Top 5 levels, against 4,401 matching messages of the exchange's own top 5 stream | 0 differences |
 | Reconnects / dropped records | 0 / 0 |
-| Processing time (p50 / p95 / p99) | 64 / 186 / 409 µs |
-| Memory use | about 13 MB |
+| Processing time (p50 / p95 / p99 / max) | 85 / 226 / 515 / 2,219 µs |
+| Memory use after the first minute | about 13 to 15 MB, not growing over the run |
+| CPU use | 0.6% of one core |
 
-Times were measured on a laptop (WSL2) and do not include network delay. This was a short run, so it
-says little about long-term stability.
+During the run the price fell about 49 USDT below the lowest level of the full book fetched at the start.
+The top 5 still matched the exchange there, in 517 of the 1,359 comparisons with a full book.
 
-A 48-hour non-stop test has not been done yet; its result will be added here.
+Times were measured on a laptop (WSL2) and do not include network delay. The connection never dropped
+during these 2 hours, so recovery was tested separately, as described below.
+
+The [full report](live_test/results/2026-12-27_2h/report.md) lists every check, and
+[live_test](live_test/README.md) explains how to repeat both tests.
+
+A 48-hour non-stop test has not been done yet; its results will be added here very soon.
+
+### Connection cuts
+
+On the same day the engine's connection to the live exchange was cut on purpose, 7 times in 4 different
+ways, while the raw recorder stayed connected.
+
+| What was cut | What the engine did | Not recorded |
+| :--- | :--- | :--- |
+| Connection broken off (2 times) | Noticed at once, reconnected after 1 s | 2.3 and 2.5 s |
+| All traffic lost for 5 s (2 times) | Kept the connection; the delayed packets arrived and were recorded | nothing |
+| Network gone for 30 s (2 times) | Noticed after 15 s without data, retried after 1, 2, 4, 8, 16 s | 47 s each time |
+| Network gone for 150 s (once) | Noticed after 15 s without data, retry waits grew to 30 s and stayed there | 167 s |
+
+- Every break is visible in the recording as a new `resync_epoch`. Within a session no packet was missing.
+- After every reconnect the rows matched the exchange's own top 5 levels again, with 0 differences.
+- The gap is longer than the outage itself. Once the network was back, it took about 17 s until the next
+  attempt was due and recording continued. With waits of up to 30 s, it can take longer than that.
+
+The [full report](live_test/results/2026-12-27_connection_cuts/report.md) lists every check.
 
 ## Project layout
 
@@ -211,6 +245,7 @@ A 48-hour non-stop test has not been done yet; its result will be added here.
 | `src/storage.rs` | Parquet writer |
 | `src/session_tests.rs` | Session tests against the fake exchange |
 | `examples/inspect_parquet.rs` | Tool that checks recorded files |
+| `live_test/` | Live tests against the exchange's raw data, and their results |
 
 ## Known limits
 

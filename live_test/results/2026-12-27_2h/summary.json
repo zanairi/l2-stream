@@ -1,0 +1,185 @@
+{
+  "passed": true,
+  "run": {
+    "started_utc": "2026-12-27T04:12:17Z",
+    "planned_minutes": 120.0,
+    "commit": "b504a5ef4f236bca06f021162db93cef55180b53",
+    "engine_source_modified": false,
+    "binary_sha256": "36e84c1ed73af5d3c790ef77c983a0a04b14acc8209258fe5b012d53c7fc2a47",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cpu": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
+    "cpu_count": 8,
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "ran_seconds": 7200.2,
+    "ended_utc": "2026-12-27T06:12:19Z",
+    "engine_exited_early": false,
+    "exit_code": 0,
+    "shutdown_seconds": 0.117,
+    "inspect_exit_code": 0
+  },
+  "checks": [
+    {
+      "check": "Ran for the whole planned time",
+      "passed": true,
+      "measured": "120.0 of 120 minutes"
+    },
+    {
+      "check": "Stopped cleanly",
+      "passed": true,
+      "measured": "exit code 0"
+    },
+    {
+      "check": "The raw recording covers every row",
+      "passed": true,
+      "measured": "70,562 of 70,562 rows"
+    },
+    {
+      "check": "No packet missing or extra",
+      "passed": true,
+      "measured": "0 missing, 0 extra"
+    },
+    {
+      "check": "Rows in order, none twice",
+      "passed": true,
+      "measured": "70,562 rows"
+    },
+    {
+      "check": "Each row follows directly on the one before it",
+      "passed": true,
+      "measured": "0 differences in 70,561"
+    },
+    {
+      "check": "Exchange time stored correctly",
+      "passed": true,
+      "measured": "0 differences in 70,562"
+    },
+    {
+      "check": "Top 5 levels and spread, recomputed from raw packets",
+      "passed": true,
+      "measured": "0 differences in 70,562"
+    },
+    {
+      "check": "Balance, recomputed from raw packets",
+      "passed": true,
+      "measured": "0 differences in 70,562"
+    },
+    {
+      "check": "OFI, recomputed from raw packets",
+      "passed": true,
+      "measured": "0 differences in 70,561"
+    },
+    {
+      "check": "Top 5 levels, against the exchange's own top 5 stream",
+      "passed": true,
+      "measured": "0 differences in 4,401"
+    },
+    {
+      "check": "Top 5 levels, against fresh full books from the exchange",
+      "passed": true,
+      "measured": "0 differences in 1,359"
+    },
+    {
+      "check": "No record dropped",
+      "passed": true,
+      "measured": "0 dropped"
+    },
+    {
+      "check": "Every row the engine counted is in the files",
+      "passed": true,
+      "measured": "70562 written, 70562 sealed, 70562 read back"
+    },
+    {
+      "check": "All files valid and finished",
+      "passed": true,
+      "measured": "25 files, 0 unfinished"
+    }
+  ],
+  "engine": {
+    "rows": 70562,
+    "files": 25,
+    "unfinished_files": 0,
+    "size_mb": 3.53,
+    "recorded_minutes": 119.96,
+    "resyncs": [],
+    "counters": {
+      "uptime_s": 7200,
+      "sessions": 1,
+      "resync_epoch": 1798344739719,
+      "processed_msgs": 70576,
+      "written_rows": 70562,
+      "sealed_rows": 70562,
+      "dropped_records": 0
+    },
+    "latency_us": {
+      "p50": 85,
+      "p95": 226,
+      "p99": 515,
+      "p99.9": 829,
+      "max": 2219,
+      "mean": 107.6
+    },
+    "longest_gap_between_packets_ms": 108,
+    "price_range_usdt": 199.9
+  },
+  "raw_comparison": {
+    "sessions": 1,
+    "raw_packets": 70628,
+    "raw_recorder_connections": 1,
+    "raw_sequence_gaps": 0,
+    "rows_covered_by_raw": 70562,
+    "missing_packets": 0,
+    "extra_packets": 0,
+    "packets_during_reconnects": 0,
+    "sequence_chain": {
+      "compared": 70561,
+      "different": 0,
+      "examples": []
+    },
+    "event_time": {
+      "compared": 70562,
+      "different": 0,
+      "examples": []
+    },
+    "replay_book": {
+      "compared": 70562,
+      "different": 0,
+      "examples": []
+    },
+    "replay_imbalance": {
+      "compared": 70562,
+      "different": 0,
+      "examples": []
+    },
+    "replay_ofi": {
+      "compared": 70561,
+      "different": 0,
+      "examples": []
+    },
+    "exchange_top5_stream": {
+      "compared": 4401,
+      "different": 0,
+      "examples": []
+    },
+    "exchange_rest_book": {
+      "compared": 1359,
+      "different": 0,
+      "examples": []
+    },
+    "rest_books_outside_recording": 1
+  },
+  "resources": {
+    "memory_mb": {
+      "minute_1": 13.4,
+      "minute_10": 14.2,
+      "minute_30": 14.6,
+      "minute_60": 13.3,
+      "minute_90": 13.3,
+      "end": 13.2,
+      "peak": 14.6
+    },
+    "cpu_percent_of_one_core": 0.56,
+    "threads_max": 11,
+    "open_files_max": 13,
+    "longest_sample_gap_s": 10.1
+  }
+}

@@ -1,3 +1,5 @@
 /target
 /data/*
 !/data/.gitkeep
+/live_test/.venv
+__pycache__/
