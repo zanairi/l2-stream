@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::parser::{
-    parse_level, ParseFixedError, PriceLevel, RawDepthUpdate, PRICE_DECIMALS, QTY_DECIMALS,
+    PRICE_DECIMALS, ParseFixedError, PriceLevel, QTY_DECIMALS, RawDepthUpdate, parse_level,
 };
 
 #[derive(Debug, Default)]
@@ -121,18 +121,27 @@ mod tests {
 
         assert_eq!(
             book.best_bid(),
-            Some(PriceLevel { price: 4_506_260, qty: 3_513 })
+            Some(PriceLevel {
+                price: 4_506_260,
+                qty: 3_513
+            })
         );
         assert_eq!(
             book.best_ask(),
-            Some(PriceLevel { price: 4_506_270, qty: 5_914 })
+            Some(PriceLevel {
+                price: 4_506_270,
+                qty: 5_914
+            })
         );
         assert_eq!(book.spread(), Some(10));
 
         book.update_ask(4_506_270, 5_967);
         assert_eq!(
             book.best_ask(),
-            Some(PriceLevel { price: 4_506_270, qty: 5_967 })
+            Some(PriceLevel {
+                price: 4_506_270,
+                qty: 5_967
+            })
         );
         assert_eq!(book.ask_depth(), 2);
     }
@@ -148,7 +157,10 @@ mod tests {
         book.update_ask(4_506_270, 0);
         assert_eq!(
             book.best_ask(),
-            Some(PriceLevel { price: 4_506_300, qty: 13 })
+            Some(PriceLevel {
+                price: 4_506_300,
+                qty: 13
+            })
         );
         assert_eq!(book.ask_depth(), 1);
         assert_eq!(book.spread(), Some(40));
@@ -156,7 +168,10 @@ mod tests {
         book.update_bid(4_506_260, 0);
         assert_eq!(
             book.best_bid(),
-            Some(PriceLevel { price: 4_506_250, qty: 1_000 })
+            Some(PriceLevel {
+                price: 4_506_250,
+                qty: 1_000
+            })
         );
         assert_eq!(book.bid_depth(), 1);
     }
@@ -181,7 +196,10 @@ mod tests {
         assert_eq!(res, Err(ParseFixedError::InvalidFormat));
         assert_eq!(
             book.best_bid(),
-            Some(PriceLevel { price: 4_506_260, qty: 1_000 })
+            Some(PriceLevel {
+                price: 4_506_260,
+                qty: 1_000
+            })
         );
     }
 }

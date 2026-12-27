@@ -40,7 +40,9 @@ impl fmt::Display for StorageError {
             Self::Io(e) => write!(f, "Disk G/Ç hatası: {e}"),
             Self::Arrow(e) => write!(f, "Arrow sütun hatası: {e}"),
             Self::Parquet(e) => write!(f, "Parquet yazım hatası: {e}"),
-            Self::WorkerPanicked => write!(f, "Parquet yazıcı iş parçacığı beklenmedik biçimde çöktü"),
+            Self::WorkerPanicked => {
+                write!(f, "Parquet yazıcı iş parçacığı beklenmedik biçimde çöktü")
+            }
         }
     }
 }
@@ -443,7 +445,9 @@ impl ColumnarBatchBuffer {
 
     fn build_and_clear(&mut self, schema: &Arc<Schema>) -> Result<RecordBatch, ArrowError> {
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(10 + TOP_LEVELS * 4);
-        columns.push(Arc::new(Int64Array::from(self.exchange_event_ts_ms.clone())));
+        columns.push(Arc::new(Int64Array::from(
+            self.exchange_event_ts_ms.clone(),
+        )));
         columns.push(Arc::new(Int64Array::from(self.local_recv_ts_us.clone())));
         columns.push(Arc::new(UInt64Array::from(self.final_update_id.clone())));
         columns.push(Arc::new(UInt64Array::from(self.resync_epoch.clone())));
@@ -452,7 +456,9 @@ impl ColumnarBatchBuffer {
         columns.push(Arc::new(Int64Array::from(self.spread.clone())));
         columns.push(Arc::new(Float64Array::from(self.imbalance_5.clone())));
         columns.push(Arc::new(Int64Array::from(self.ofi.clone())));
-        columns.push(Arc::new(UInt64Array::from(self.internal_latency_us.clone())));
+        columns.push(Arc::new(UInt64Array::from(
+            self.internal_latency_us.clone(),
+        )));
 
         for col in &self.bid_prices {
             columns.push(Arc::new(Int64Array::from(col.clone())));
@@ -554,7 +560,10 @@ fn clear_orphaned_tmp_files(data_dir: &Path, symbol_prefix: &str) -> Result<usiz
         if file.metadata()?.len() == 0 {
             fs::remove_file(&path)?;
         } else {
-            fs::rename(&path, data_dir.join(format!("{stem}.corrupt.{quarantine_ts}.tmp")))?;
+            fs::rename(
+                &path,
+                data_dir.join(format!("{stem}.corrupt.{quarantine_ts}.tmp")),
+            )?;
         }
         cleared += 1;
     }
@@ -779,7 +788,8 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_writes_and_reads_back_exact_i64_values() -> Result<(), Box<dyn std::error::Error>> {
+    fn roundtrip_writes_and_reads_back_exact_i64_values() -> Result<(), Box<dyn std::error::Error>>
+    {
         let tmp = TempTestDir::new("roundtrip")?;
         let mut cfg = StorageConfig::with_data_dir(&tmp.path);
         cfg.batch_max_rows = 2;
@@ -870,7 +880,8 @@ mod tests {
     }
 
     #[test]
-    fn hourly_rotation_seals_previous_hour_and_opens_new_tmp() -> Result<(), Box<dyn std::error::Error>> {
+    fn hourly_rotation_seals_previous_hour_and_opens_new_tmp()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("rotation")?;
         let mut cfg = StorageConfig::with_data_dir(&tmp.path);
         cfg.batch_max_rows = 4;
@@ -882,7 +893,12 @@ mod tests {
         assert_eq!(utc_hour_key(hour_14_start_us), "2026-12-24_14");
 
         let handle = StorageHandle::spawn(cfg)?;
-        assert!(handle.try_record(make_sample_record(hour_13_end_us - 500_000, 1, 10, Some(0.1))));
+        assert!(handle.try_record(make_sample_record(
+            hour_13_end_us - 500_000,
+            1,
+            10,
+            Some(0.1)
+        )));
         assert!(handle.try_record(make_sample_record(hour_13_end_us, 2, 20, Some(0.2))));
         assert!(handle.try_record(make_sample_record(hour_14_start_us, 3, -5, Some(-0.1))));
 
@@ -922,7 +938,8 @@ mod tests {
     }
 
     #[test]
-    fn graceful_shutdown_flushes_unfilled_final_batch_without_loss() -> Result<(), Box<dyn std::error::Error>> {
+    fn graceful_shutdown_flushes_unfilled_final_batch_without_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("shutdown")?;
         let mut cfg = StorageConfig::with_data_dir(&tmp.path);
         // Otomatik satır ve süre eşiklerini bilerek çok yüksek tutuyoruz;
@@ -956,7 +973,8 @@ mod tests {
     }
 
     #[test]
-    fn full_channel_never_blocks_hot_path_and_increments_dropped_records() -> Result<(), Box<dyn std::error::Error>> {
+    fn full_channel_never_blocks_hot_path_and_increments_dropped_records()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("backpressure")?;
         let mut cfg = StorageConfig::with_data_dir(&tmp.path);
         cfg.channel_capacity = 4;
@@ -974,7 +992,8 @@ mod tests {
         let base_ts_us: i64 = 1_798_070_400_000_000;
         let start = Instant::now();
         for i in 1..=10_u64 {
-            let accepted = handle.try_record(make_sample_record(base_ts_us + (i as i64), i, 1, None));
+            let accepted =
+                handle.try_record(make_sample_record(base_ts_us + (i as i64), i, 1, None));
             if i <= 4 {
                 assert!(accepted);
             } else {
@@ -1007,7 +1026,12 @@ mod tests {
     }
 
     fn sample(update_id: u64) -> BookRecord {
-        make_sample_record(BASE_TS_US + (update_id as i64) * 100_000, update_id, 0, None)
+        make_sample_record(
+            BASE_TS_US + (update_id as i64) * 100_000,
+            update_id,
+            0,
+            None,
+        )
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
@@ -1031,7 +1055,10 @@ mod tests {
     }
 
     fn row_count(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
-        Ok(read_parquet_batches(path)?.iter().map(RecordBatch::num_rows).sum())
+        Ok(read_parquet_batches(path)?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum())
     }
 
     #[test]
@@ -1066,7 +1093,8 @@ mod tests {
     }
 
     #[test]
-    fn hour_comes_from_local_clock_and_files_sort_in_time_order() -> Result<(), Box<dyn std::error::Error>> {
+    fn hour_comes_from_local_clock_and_files_sort_in_time_order()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("local_hour")?;
         let mut rec = sample(1);
         rec.local_recv_ts_us = BASE_TS_US;
@@ -1094,8 +1122,14 @@ mod tests {
             }
             handle.shutdown()?;
         }
-        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?, 3);
-        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?, 1);
+        assert_eq!(
+            row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?,
+            3
+        );
+        assert_eq!(
+            row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?,
+            1
+        );
         Ok(())
     }
 
@@ -1122,12 +1156,16 @@ mod tests {
         assert!(handle.try_record(sample(3)));
         handle.shutdown()?;
         assert_eq!(tel.sealed_rows(), 3);
-        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?, 1);
+        assert_eq!(
+            row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?,
+            1
+        );
         Ok(())
     }
 
     #[test]
-    fn batches_reach_the_encoder_only_when_a_threshold_is_met() -> Result<(), Box<dyn std::error::Error>> {
+    fn batches_reach_the_encoder_only_when_a_threshold_is_met()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Hiçbir eşik dolmadan: kayıt da tick de yazmamalı.
         let tmp = TempTestDir::new("thresholds")?;
         let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
@@ -1136,7 +1174,9 @@ mod tests {
         assert!(handle.try_record(sample(1)));
         handle.try_tick();
         assert!(handle.try_record(sample(2)));
-        wait_until("dosya açılmalı", || tel.active_file().ends_with("_00.parquet.tmp"))?;
+        wait_until("dosya açılmalı", || {
+            tel.active_file().ends_with("_00.parquet.tmp")
+        })?;
         thread::sleep(Duration::from_millis(100));
         assert_eq!((tel.written_rows(), tel.sealed_rows()), (0, 0));
         handle.shutdown()?;
@@ -1161,7 +1201,9 @@ mod tests {
         let handle = StorageHandle::spawn(cfg)?;
         assert!(handle.try_record(sample(1)));
         let tel = Arc::clone(handle.telemetry());
-        wait_until("süre eşiği kayıtla yazmalı", || tel.written_rows() == 1)?;
+        wait_until("süre eşiği kayıtla yazmalı", || {
+            tel.written_rows() == 1
+        })?;
         handle.shutdown()?;
 
         let tmp = TempTestDir::new("threshold_tick")?;
@@ -1233,12 +1275,16 @@ mod tests {
         assert!(open_part.exists());
         second.shutdown()?;
         first.shutdown()?;
-        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?, 1);
+        assert_eq!(
+            row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?,
+            1
+        );
         Ok(())
     }
 
     #[test]
-    fn unopenable_part_is_an_error_not_an_endless_search() -> Result<(), Box<dyn std::error::Error>> {
+    fn unopenable_part_is_an_error_not_an_endless_search() -> Result<(), Box<dyn std::error::Error>>
+    {
         let tmp = TempTestDir::new("unopenable")?;
         let err = create_next_part(&tmp.path, "olmayan_klasor/btcusdt", "2026-12-24_00").err();
         assert!(matches!(err, Some(StorageError::Io(e)) if e.kind() == ErrorKind::NotFound));
@@ -1248,7 +1294,8 @@ mod tests {
     // /dev/full her yazımı ENOSPC ile, /dev/null ise fsync'i EINVAL ile reddeder.
     #[cfg(target_os = "linux")]
     #[test]
-    fn failed_footer_or_fsync_never_yields_a_parquet_name() -> Result<(), Box<dyn std::error::Error>> {
+    fn failed_footer_or_fsync_never_yields_a_parquet_name() -> Result<(), Box<dyn std::error::Error>>
+    {
         for device in ["/dev/full", "/dev/null"] {
             let tmp = TempTestDir::new("seal_failure")?;
             let tmp_path = tmp.path.join("x.parquet.tmp");
@@ -1287,11 +1334,16 @@ mod tests {
         fs::remove_dir(&dir)?;
         fs::write(&dir, "")?;
         assert!(handle.try_record(sample(1)));
-        wait_until("yazıcının ölümü görülmeli", || handle.is_writer_dead())?;
+        wait_until("yazıcının ölümü görülmeli", || {
+            handle.is_writer_dead()
+        })?;
         assert!(!handle.try_record(sample(2)));
         assert_eq!(handle.telemetry().dropped_records(), 1);
 
-        let err = handle.shutdown().err().ok_or("shutdown hatayı bildirmeli")?;
+        let err = handle
+            .shutdown()
+            .err()
+            .ok_or("shutdown hatayı bildirmeli")?;
         assert!(err.to_string().starts_with("Disk G/Ç hatası: "), "{err}");
         Ok(())
     }

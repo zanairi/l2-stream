@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::fmt;
 
 pub const PRICE_DECIMALS: u32 = 2; // Örn: "45062.70" -> 4_506_270 (1 tick = 0.01)
-pub const QTY_DECIMALS: u32 = 3;   // Örn: "5.914"    -> 5_914     (1 lot  = 0.001)
+pub const QTY_DECIMALS: u32 = 3; // Örn: "5.914"    -> 5_914     (1 lot  = 0.001)
 pub const EXPECTED_EVENT_TYPE: &str = "depthUpdate";
 pub const EXPECTED_SYMBOL: &str = "BTCUSDT";
 
@@ -51,7 +51,9 @@ impl fmt::Display for ParseFixedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInput => write!(f, "Boş sayı metni geldi"),
-            Self::InvalidFormat => write!(f, "Geçersiz sayı biçimi (negatif veya rakam dışı karakter)"),
+            Self::InvalidFormat => {
+                write!(f, "Geçersiz sayı biçimi (negatif veya rakam dışı karakter)")
+            }
             Self::TooManyDecimals => write!(f, "Beklenenden fazla ondalık basamak var"),
             Self::Overflow => write!(f, "Sayı i64 sınırını aştı (taşma)"),
             Self::NonPositivePrice => write!(f, "Fiyat sıfır veya negatif olamaz"),
@@ -154,9 +156,18 @@ mod tests {
     #[test]
     fn parse_fixed_point_error_cases() {
         assert_eq!(parse_fixed_point("", 2), Err(ParseFixedError::EmptyInput));
-        assert_eq!(parse_fixed_point("-10.50", 2), Err(ParseFixedError::InvalidFormat));
-        assert_eq!(parse_fixed_point("12.34.56", 2), Err(ParseFixedError::InvalidFormat));
-        assert_eq!(parse_fixed_point("95123.456", 2), Err(ParseFixedError::TooManyDecimals));
+        assert_eq!(
+            parse_fixed_point("-10.50", 2),
+            Err(ParseFixedError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_fixed_point("12.34.56", 2),
+            Err(ParseFixedError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_fixed_point("95123.456", 2),
+            Err(ParseFixedError::TooManyDecimals)
+        );
         assert_eq!(
             parse_fixed_point("99999999999999999999.00", 2),
             Err(ParseFixedError::Overflow)
@@ -198,9 +209,18 @@ mod tests {
 
     #[test]
     fn parse_fixed_point_dot_edges_and_trailing_zeros() {
-        assert_eq!(parse_fixed_point("123.", 2), Err(ParseFixedError::InvalidFormat));
-        assert_eq!(parse_fixed_point(".5", 2), Err(ParseFixedError::InvalidFormat));
-        assert_eq!(parse_fixed_point(".", 2), Err(ParseFixedError::InvalidFormat));
+        assert_eq!(
+            parse_fixed_point("123.", 2),
+            Err(ParseFixedError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_fixed_point(".5", 2),
+            Err(ParseFixedError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_fixed_point(".", 2),
+            Err(ParseFixedError::InvalidFormat)
+        );
         assert_eq!(parse_fixed_point("0.0000", 3), Ok(0));
         assert_eq!(parse_fixed_point("45062.700000", 2), Ok(4_506_270));
         assert_eq!(
@@ -216,10 +236,7 @@ mod tests {
     #[test]
     fn parse_fixed_point_i64_max_fraction_addition_boundary() {
         // i64::MAX = 9_223_372_036_854_775_807
-        assert_eq!(
-            parse_fixed_point("92233720368547758.07", 2),
-            Ok(i64::MAX)
-        );
+        assert_eq!(parse_fixed_point("92233720368547758.07", 2), Ok(i64::MAX));
         assert_eq!(
             parse_fixed_point("92233720368547758.08", 2),
             Err(ParseFixedError::Overflow)

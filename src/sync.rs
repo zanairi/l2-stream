@@ -4,9 +4,7 @@ use std::fmt;
 use serde::Deserialize;
 
 use crate::book::OrderBook;
-use crate::parser::{
-    parse_level, ParseFixedError, RawDepthUpdate, PRICE_DECIMALS, QTY_DECIMALS,
-};
+use crate::parser::{PRICE_DECIMALS, ParseFixedError, QTY_DECIMALS, RawDepthUpdate, parse_level};
 
 pub const DEFAULT_MAX_BUFFER_SIZE: usize = 2_000;
 
@@ -262,8 +260,7 @@ impl OrderBookSyncer {
                     return &self.state;
                 }
 
-                if event.first_update_id <= last_u
-                    || event.final_update_id < event.first_update_id
+                if event.first_update_id <= last_u || event.final_update_id < event.first_update_id
                 {
                     self.book = OrderBook::new();
                     self.state = SyncState::NeedsResync(ResyncReason::InvalidSequenceOrder {
@@ -521,7 +518,10 @@ mod tests {
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
 
         let snap = make_snapshot(102, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
-        assert_eq!(*syncer.apply_snapshot(&snap), SyncState::Synced { last_u: 105 });
+        assert_eq!(
+            *syncer.apply_snapshot(&snap),
+            SyncState::Synced { last_u: 105 }
+        );
 
         let state = syncer.on_delta(make_delta(106, 110, 999, &[], &[]));
         assert_eq!(
@@ -540,7 +540,10 @@ mod tests {
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
 
         let snap = make_snapshot(102, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
-        assert_eq!(*syncer.apply_snapshot(&snap), SyncState::Synced { last_u: 105 });
+        assert_eq!(
+            *syncer.apply_snapshot(&snap),
+            SyncState::Synced { last_u: 105 }
+        );
 
         let state = syncer.on_delta(make_delta(106, 110, 105, &[("45000.10", "5.000")], &[]));
         assert_eq!(
@@ -685,7 +688,10 @@ mod tests {
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
 
         let snap = make_snapshot(102, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
-        assert_eq!(*syncer.apply_snapshot(&snap), SyncState::Synced { last_u: 105 });
+        assert_eq!(
+            *syncer.apply_snapshot(&snap),
+            SyncState::Synced { last_u: 105 }
+        );
 
         let state = syncer.on_delta(make_delta(106, 110, 105, &[("45000.00", "0.000")], &[]));
         assert_eq!(
@@ -706,7 +712,10 @@ mod tests {
         syncer.on_delta(make_delta(108, 112, 100, &[("45000.05", "2.500")], &[]));
 
         let snap = make_snapshot(103, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
-        assert_eq!(*syncer.apply_snapshot(&snap), SyncState::Synced { last_u: 112 });
+        assert_eq!(
+            *syncer.apply_snapshot(&snap),
+            SyncState::Synced { last_u: 112 }
+        );
         assert_eq!(syncer.book().spread(), Some(5));
 
         // 2) AwaitingBridge üzerinden köprüleme: pu (105) == lastUpdateId (105) < U (110)
@@ -728,7 +737,10 @@ mod tests {
         let mut syncer = OrderBookSyncer::new(2);
         syncer.on_delta(make_delta(100, 105, 99, &[], &[]));
         let snap = make_snapshot(102, &[("45000.00", "1.000")], &[("45000.10", "1.000")]);
-        assert_eq!(*syncer.apply_snapshot(&snap), SyncState::Synced { last_u: 105 });
+        assert_eq!(
+            *syncer.apply_snapshot(&snap),
+            SyncState::Synced { last_u: 105 }
+        );
 
         let regressed = syncer.on_delta(make_delta(105, 104, 105, &[], &[]));
         assert_eq!(
@@ -967,7 +979,11 @@ mod tests {
     #[test]
     fn wrong_header_in_synced_stream_clears_book_and_late_snapshot_is_ignored() {
         let mut syncer = synced_at_105();
-        syncer.apply_snapshot(&make_snapshot(500, &[("1.00", "1.000")], &[("2.00", "1.000")]));
+        syncer.apply_snapshot(&make_snapshot(
+            500,
+            &[("1.00", "1.000")],
+            &[("2.00", "1.000")],
+        ));
         assert_eq!(*syncer.state(), SyncState::Synced { last_u: 105 });
         assert_eq!(syncer.book().spread(), Some(10));
 

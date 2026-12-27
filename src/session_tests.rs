@@ -2,13 +2,13 @@
 
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use tokio_tungstenite::{accept_async, WebSocketStream};
+use tokio_tungstenite::{WebSocketStream, accept_async};
 
 use super::*;
 
@@ -237,7 +237,11 @@ async fn watchdog_fires_when_only_control_frames_arrive() -> TestResult {
     // Sessizlik (400 ms) tek başına bu eşiği aşar; yine de kararlı süreye sayılmamalı.
     engine.min_stable_sync = SHORT_READ_TIMEOUT / 2;
     let outcome = engine.run(&ws_url, &rest_url).await?;
-    assert!(outcome.reason.contains("depth paketi gelmedi"), "{}", outcome.reason);
+    assert!(
+        outcome.reason.contains("depth paketi gelmedi"),
+        "{}",
+        outcome.reason
+    );
     assert!(!outcome.stable_sync);
     assert_eq!(engine.processed_msgs, 2);
     Ok(())
@@ -262,11 +266,18 @@ async fn resync_starts_with_clean_ofi_and_latency_skips_unsynced_packets() -> Te
         TestResult::Ok(())
     });
     let outcome = engine.run(&ws_url, &rest_url).await?;
-    assert!(outcome.reason.contains("Borsa bağlantıyı kapattı"), "{}", outcome.reason);
+    assert!(
+        outcome.reason.contains("Borsa bağlantıyı kapattı"),
+        "{}",
+        outcome.reason
+    );
     assert_eq!(outcome.retry_after_secs, None);
     assert_eq!(engine.processed_msgs, 7);
     let first_session_samples = engine.latency.total_recorded();
-    assert!((1..=5).contains(&first_session_samples), "{first_session_samples}");
+    assert!(
+        (1..=5).contains(&first_session_samples),
+        "{first_session_samples}"
+    );
     assert!(engine.ofi.last_ofi().is_some());
 
     // 2. oturum: fiyat 1.000 $ yukarıda ve snapshot (125) tampondaki son u'dan (120) yeni; köprü üçüncü delta.
@@ -316,8 +327,16 @@ async fn sustained_depth_flow_marks_session_stable() -> TestResult {
 #[tokio::test]
 async fn rest_ban_propagates_full_retry_after() -> TestResult {
     for (status, expected_wait, expected_reason) in [
-        ("418 I'm a teapot", 259_200, "HTTP 418 IP geçici yasağı (bekleme=259200s)"),
-        ("429 Too Many Requests", MAX_429_WAIT_SECS, "HTTP 429 Rate Limit aşıldı (bekleme=300s)"),
+        (
+            "418 I'm a teapot",
+            259_200,
+            "HTTP 418 IP geçici yasağı (bekleme=259200s)",
+        ),
+        (
+            "429 Too Many Requests",
+            MAX_429_WAIT_SECS,
+            "HTTP 429 Rate Limit aşıldı (bekleme=300s)",
+        ),
     ] {
         let (ws_listener, ws_url) = bind("ws").await?;
         let (rest_listener, rest_url) = bind("http").await?;
@@ -332,7 +351,11 @@ async fn rest_ban_propagates_full_retry_after() -> TestResult {
         });
 
         let outcome = Engine::new()?.run(&ws_url, &rest_url).await?;
-        assert!(outcome.reason.contains(expected_reason), "{}", outcome.reason);
+        assert!(
+            outcome.reason.contains(expected_reason),
+            "{}",
+            outcome.reason
+        );
         assert_eq!(outcome.retry_after_secs, Some(expected_wait));
     }
     Ok(())
@@ -348,7 +371,11 @@ async fn websocket_handshake_rejection_honors_retry_after() -> TestResult {
         let (ws_listener, ws_url) = bind("ws").await?;
         spawn_http(ws_listener, http_response(status, header, ""));
         let outcome = Engine::new()?.run(&ws_url, "http://127.0.0.1:9/").await?;
-        assert!(outcome.reason.contains("WebSocket bağlantı hatası"), "{}", outcome.reason);
+        assert!(
+            outcome.reason.contains("WebSocket bağlantı hatası"),
+            "{}",
+            outcome.reason
+        );
         assert_eq!(outcome.retry_after_secs, expected, "{status}");
     }
     Ok(())
@@ -358,7 +385,10 @@ async fn websocket_handshake_rejection_honors_retry_after() -> TestResult {
 async fn broken_stream_data_ends_session() -> TestResult {
     let gap = delta(9, "45000.00", "45000.10", "1.000");
     for (bad_frame, expected_reason) in [
-        (Message::text(r#"{"code":-1,"msg":"x"}"#), "Bozuk WebSocket JSON paketi"),
+        (
+            Message::text(r#"{"code":-1,"msg":"x"}"#),
+            "Bozuk WebSocket JSON paketi",
+        ),
         (gap, "Sequence Gap"),
     ] {
         let (ws_listener, ws_url) = bind("ws").await?;
@@ -373,7 +403,11 @@ async fn broken_stream_data_ends_session() -> TestResult {
 
         let mut engine = Engine::new()?;
         let outcome = engine.run(&ws_url, &rest_url).await?;
-        assert!(outcome.reason.contains(expected_reason), "{}", outcome.reason);
+        assert!(
+            outcome.reason.contains(expected_reason),
+            "{}",
+            outcome.reason
+        );
         assert!(!outcome.stable_sync);
     }
     Ok(())
@@ -446,7 +480,10 @@ async fn shutdown_signal_interrupts_pending_snapshot() -> TestResult {
 async fn retry_wait_elapses_or_yields_to_shutdown() -> TestResult {
     let mut engine = Engine::new()?;
     let started = Instant::now();
-    assert!(matches!(engine.wait(Duration::from_millis(150)).await?, WaitEnd::Elapsed));
+    assert!(matches!(
+        engine.wait(Duration::from_millis(150)).await?,
+        WaitEnd::Elapsed
+    ));
     assert!(started.elapsed() >= Duration::from_millis(150));
 
     // Üç günlük 418 beklemesi: sinyal gelmese HARD_LIMIT'e takılırdı.
@@ -466,9 +503,16 @@ async fn open_part_is_sealed_while_waiting_to_reconnect() -> TestResult {
     let telemetry = Arc::clone(engine.storage.as_ref().ok_or("storage kapalı")?.telemetry());
     assert_eq!(telemetry.sealed_rows(), 0);
 
-    assert!(matches!(engine.wait(Duration::from_millis(3_500)).await?, WaitEnd::Elapsed));
+    assert!(matches!(
+        engine.wait(Duration::from_millis(3_500)).await?,
+        WaitEnd::Elapsed
+    ));
     assert!(telemetry.sealed_rows() > 0);
-    assert!(telemetry.active_file().ends_with(".parquet"), "{}", telemetry.active_file());
+    assert!(
+        telemetry.active_file().ends_with(".parquet"),
+        "{}",
+        telemetry.active_file()
+    );
     Ok(())
 }
 

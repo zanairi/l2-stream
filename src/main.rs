@@ -12,14 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
-use tokio::time::{timeout, Interval};
+use tokio::time::{Interval, timeout};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Error as WsError, Message},
 };
 
-use metrics::{depth_imbalance, mid_price, LatencyTracker, OfiTracker};
-use parser::{RawDepthUpdate, PRICE_DECIMALS, QTY_DECIMALS};
+use metrics::{LatencyTracker, OfiTracker, depth_imbalance, mid_price};
+use parser::{PRICE_DECIMALS, QTY_DECIMALS, RawDepthUpdate};
 use storage::{BookRecord, RecordMeta, StorageConfig, StorageHandle, StorageTelemetry};
 use sync::{DepthSnapshot, OrderBookSyncer, SyncState};
 
@@ -81,11 +81,7 @@ fn now_unix_micros() -> i64 {
     i64::try_from(dur.as_micros()).unwrap_or(i64::MAX)
 }
 
-fn print_metrics_summary(
-    syncer: &OrderBookSyncer,
-    ofi: &mut OfiTracker,
-    latency: &LatencyTracker,
-) {
+fn print_metrics_summary(syncer: &OrderBookSyncer, ofi: &mut OfiTracker, latency: &LatencyTracker) {
     let book = syncer.book();
     let mid_str = match mid_price(book, PRICE_DECIMALS) {
         Some(m) => format!("{m:.2}"),
@@ -156,7 +152,7 @@ fn spawn_shutdown_listener() -> watch::Receiver<bool> {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{signal, SignalKind};
+            use tokio::signal::unix::{SignalKind, signal};
             match signal(SignalKind::terminate()) {
                 Ok(mut sigterm) => {
                     tokio::select! {
@@ -173,14 +169,18 @@ fn spawn_shutdown_listener() -> watch::Receiver<bool> {
                         "[WARN] SIGTERM dinleyicisi kurulamadı ({e}); yalnızca SIGINT dinleniyor."
                     ));
                     let _ = tokio::signal::ctrl_c().await;
-                    log_out(format_args!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."));
+                    log_out(format_args!(
+                        "\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."
+                    ));
                 }
             }
         }
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
-            log_out(format_args!("\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."));
+            log_out(format_args!(
+                "\n[SHUTDOWN] SIGINT (Ctrl+C) alındı; güvenli kapanış başlatılıyor..."
+            ));
         }
         let _ = tx.send(true);
     });
@@ -219,7 +219,10 @@ fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<&str> {
     headers.get("retry-after").and_then(|v| v.to_str().ok())
 }
 
-async fn fetch_snapshot(client: reqwest::Client, url: String) -> Result<DepthSnapshot, SnapshotError> {
+async fn fetch_snapshot(
+    client: reqwest::Client,
+    url: String,
+) -> Result<DepthSnapshot, SnapshotError> {
     let resp = client.get(url).send().await.map_err(|e| SnapshotError {
         message: format!("HTTP istek hatası: {e}"),
         retry_after_secs: None,
@@ -317,10 +320,9 @@ async fn run_session(
         Ok(Err(e)) => {
             // Borsa el sıkışmayı 429/418 ile reddederse REST'teki bekleme kuralı geçerlidir.
             let retry_after_secs = match &e {
-                WsError::Http(resp) => rate_limit_wait_secs(
-                    resp.status().as_u16(),
-                    retry_after_header(resp.headers()),
-                ),
+                WsError::Http(resp) => {
+                    rate_limit_wait_secs(resp.status().as_u16(), retry_after_header(resp.headers()))
+                }
                 _ => None,
             };
             return SessionControl::Resync(SessionOutcome {
@@ -712,11 +714,12 @@ async fn main() {
             shutdown_rx: &mut shutdown_rx,
         };
 
-        let outcome = match run_session(&http_client, &mut syncer, &mut ofi, &mut latency, &mut ctx).await {
-            SessionControl::Resync(outcome) => outcome,
-            SessionControl::Shutdown => break false,
-            SessionControl::WriterDead => break true,
-        };
+        let outcome =
+            match run_session(&http_client, &mut syncer, &mut ofi, &mut latency, &mut ctx).await {
+                SessionControl::Resync(outcome) => outcome,
+                SessionControl::Shutdown => break false,
+                SessionControl::WriterDead => break true,
+            };
 
         let (wait_secs, next_backoff_secs) = plan_backoff(backoff_secs, &outcome);
         log_err(format_args!(
@@ -740,21 +743,30 @@ async fn main() {
     }
 
     let final_telemetry = std::sync::Arc::clone(storage.telemetry());
-    log_out(format_args!("[SHUTDOWN] Kanal kapatılıyor, kalan kayıtlar Parquet dosyasına mühürleniyor..."));
+    log_out(format_args!(
+        "[SHUTDOWN] Kanal kapatılıyor, kalan kayıtlar Parquet dosyasına mühürleniyor..."
+    ));
     if let Err(e) = storage.shutdown() {
-        log_err(format_args!("[ERROR] Parquet yazıcısı hatayla sonlandı: {e}"));
+        log_err(format_args!(
+            "[ERROR] Parquet yazıcısı hatayla sonlandı: {e}"
+        ));
         std::process::exit(1);
     }
 
-    log_out(format_args!("{}", health_line(
-        started_at,
-        session_no,
-        epoch_base.saturating_add(session_no),
-        processed_msgs,
-        &final_telemetry,
-        &latency,
-    )));
-    log_out(format_args!("[SHUTDOWN] Tüm veriler mühürlendi. Temiz çıkış (kod=0)."));
+    log_out(format_args!(
+        "{}",
+        health_line(
+            started_at,
+            session_no,
+            epoch_base.saturating_add(session_no),
+            processed_msgs,
+            &final_telemetry,
+            &latency,
+        )
+    ));
+    log_out(format_args!(
+        "[SHUTDOWN] Tüm veriler mühürlendi. Temiz çıkış (kod=0)."
+    ));
 }
 
 #[cfg(test)]
@@ -776,10 +788,7 @@ mod tests {
     fn rate_limit_wait_respects_and_clamps_retry_after() {
         assert_eq!(rate_limit_wait_secs(500, Some("30")), None);
         assert_eq!(rate_limit_wait_secs(429, Some("45")), Some(45));
-        assert_eq!(
-            rate_limit_wait_secs(429, None),
-            Some(DEFAULT_429_WAIT_SECS)
-        );
+        assert_eq!(rate_limit_wait_secs(429, None), Some(DEFAULT_429_WAIT_SECS));
         assert_eq!(
             rate_limit_wait_secs(418, Some("0")),
             Some(DEFAULT_418_WAIT_SECS)
@@ -830,7 +839,11 @@ mod tests {
         assert!(!is_stable_sync(Some(since), None, min));
         // 31 sn veri + 15 sn sessizlik: son paket 31. saniyede olduğu için kararlı değildir.
         assert!(!is_stable_sync(Some(since), at(31), min));
-        assert!(!is_stable_sync(Some(since), at(MIN_STABLE_SYNC_SECS - 1), min));
+        assert!(!is_stable_sync(
+            Some(since),
+            at(MIN_STABLE_SYNC_SECS - 1),
+            min
+        ));
         assert!(is_stable_sync(Some(since), at(MIN_STABLE_SYNC_SECS), min));
         // Son paket senkronizasyondan önce geldiyse süre sıfırdır.
         assert!(!is_stable_sync(at(100), Some(since), min));
@@ -854,13 +867,18 @@ mod tests {
         let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
         let now = u128::try_from(now_unix_micros()).unwrap_or(0);
         let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
-        assert!((before..=after).contains(&now), "{before} <= {now} <= {after}");
+        assert!(
+            (before..=after).contains(&now),
+            "{before} <= {now} <= {after}"
+        );
         Ok(())
     }
 
     #[test]
-    fn health_line_raises_alert_only_when_records_are_dropped() -> Result<(), storage::StorageError> {
-        let data_dir = std::env::temp_dir().join(format!("l2_stream_health_{}", std::process::id()));
+    fn health_line_raises_alert_only_when_records_are_dropped() -> Result<(), storage::StorageError>
+    {
+        let data_dir =
+            std::env::temp_dir().join(format!("l2_stream_health_{}", std::process::id()));
         let storage = StorageHandle::spawn(StorageConfig::with_data_dir(&data_dir))?;
         let telemetry = std::sync::Arc::clone(storage.telemetry());
         storage.shutdown()?;
@@ -875,7 +893,10 @@ mod tests {
         );
         telemetry.count_dropped();
         let alert = health_line(Instant::now(), 2, 1_002, 30, &telemetry, &latency);
-        assert!(alert.starts_with("[HEALTH][ALERT:DROPPED_RECORDS] uptime_s="), "{alert}");
+        assert!(
+            alert.starts_with("[HEALTH][ALERT:DROPPED_RECORDS] uptime_s="),
+            "{alert}"
+        );
         assert!(alert.contains(" dropped_records=1 "), "{alert}");
         Ok(())
     }
