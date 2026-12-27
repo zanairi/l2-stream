@@ -1,5 +1,5 @@
 # 1. Aşama: Bağımlılık önbellekli Rust derleyici katmanı (Builder)
-FROM rust:slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -12,20 +12,17 @@ RUN mkdir src \
 
 # Gerçek kaynak kodunu kopyala ve yalnızca uygulama katmanını derle
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/main.rs && cargo build --release --locked && mkdir data
 
-# 2. Aşama: Minimum saldırı yüzeyli çalışma imajı (Runtime)
-FROM debian:bookworm-slim AS runtime
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-RUN mkdir -p /app/data
+# 2. Aşama: Yalnızca program, C kütüphanesi ve kök sertifikalar; kabuk ve paket yöneticisi yok (Runtime)
+FROM gcr.io/distroless/cc-debian13 AS runtime
 
 COPY --from=builder /app/target/release/l2-stream /usr/local/bin/l2-stream
+COPY --from=builder --chown=1000:1000 /app/data /app/data
 
 ENV L2_DATA_DIR=/app/data
+
+# Root yetkisi gerekmez
+USER 1000:1000
 
 CMD ["/usr/local/bin/l2-stream"]
