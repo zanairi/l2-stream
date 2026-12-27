@@ -109,6 +109,12 @@ impl fmt::Display for ResyncReason {
     }
 }
 
+impl From<ParseFixedError> for ResyncReason {
+    fn from(value: ParseFixedError) -> Self {
+        Self::ParseError(value)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncState {
     Buffering,
@@ -159,262 +165,160 @@ impl OrderBookSyncer {
         self.buffer.len()
     }
 
-    fn check_book_invariant(book: &OrderBook) -> Result<(), ResyncReason> {
-        match (book.best_bid(), book.best_ask()) {
-            (Some(bid), Some(ask)) if bid.price < ask.price => Ok(()),
-            (bid, ask) => Err(ResyncReason::CrossedOrEmptyBook {
-                best_bid: bid.map(|b| b.price),
-                best_ask: ask.map(|a| a.price),
-            }),
-        }
-    }
-
+    /// Bir delta paketini işler. `NeedsResync` durumundan yalnızca `reset` ile çıkılır.
     pub fn on_delta(&mut self, event: RawDepthUpdate) -> &SyncState {
-        if matches!(self.state, SyncState::NeedsResync(_)) {
-            return &self.state;
+        if let Err(reason) = self.advance(event) {
+            self.fail(reason);
         }
-
-        if !event.has_expected_header() {
-            self.book = OrderBook::new();
-            self.buffer.clear();
-            self.bridge_skipped = 0;
-            self.state = SyncState::NeedsResync(ResyncReason::InvalidMessageMeta {
-                event_type: event.event_type,
-                symbol: event.symbol,
-            });
-            return &self.state;
-        }
-
-        match self.state {
-            SyncState::NeedsResync(_) => &self.state,
-            SyncState::Buffering => {
-                if self.buffer.len() >= self.max_buffer_size {
-                    self.buffer.clear();
-                    self.state = SyncState::NeedsResync(ResyncReason::BufferOverflow {
-                        max_size: self.max_buffer_size,
-                    });
-                    return &self.state;
-                }
-                self.buffer.push_back(event);
-                &self.state
-            }
-            SyncState::AwaitingBridge { snapshot_id } => {
-                if event.final_update_id < snapshot_id {
-                    if self.bridge_skipped >= self.max_buffer_size {
-                        self.book = OrderBook::new();
-                        self.bridge_skipped = 0;
-                        self.state = SyncState::NeedsResync(ResyncReason::BridgeOverflow {
-                            snapshot_id,
-                            max_skipped: self.max_buffer_size,
-                        });
-                        return &self.state;
-                    }
-                    self.bridge_skipped += 1;
-                    return &self.state;
-                }
-                self.bridge_skipped = 0;
-
-                if event.first_update_id > event.final_update_id {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::InvalidSequenceOrder {
-                        last_u: None,
-                        first_u: event.first_update_id,
-                        final_u: event.final_update_id,
-                    });
-                    return &self.state;
-                }
-
-                if event.prev_final_update_id > snapshot_id {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::StaleSnapshot {
-                        snapshot_id,
-                        first_event_u: event.first_update_id,
-                    });
-                    return &self.state;
-                }
-
-                if let Err(e) = self.book.apply_raw_update(&event) {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-                    return &self.state;
-                }
-
-                if let Err(reason) = Self::check_book_invariant(&self.book) {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(reason);
-                    return &self.state;
-                }
-
-                self.state = SyncState::Synced {
-                    last_u: event.final_update_id,
-                };
-                &self.state
-            }
-            SyncState::Synced { last_u } => {
-                if event.prev_final_update_id != last_u {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::SequenceGap {
-                        expected_pu: last_u,
-                        actual_pu: event.prev_final_update_id,
-                    });
-                    return &self.state;
-                }
-
-                if event.first_update_id <= last_u || event.final_update_id < event.first_update_id
-                {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::InvalidSequenceOrder {
-                        last_u: Some(last_u),
-                        first_u: event.first_update_id,
-                        final_u: event.final_update_id,
-                    });
-                    return &self.state;
-                }
-
-                if let Err(e) = self.book.apply_raw_update(&event) {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-                    return &self.state;
-                }
-
-                if let Err(reason) = Self::check_book_invariant(&self.book) {
-                    self.book = OrderBook::new();
-                    self.state = SyncState::NeedsResync(reason);
-                    return &self.state;
-                }
-
-                self.state = SyncState::Synced {
-                    last_u: event.final_update_id,
-                };
-                &self.state
-            }
-        }
-    }
-
-    pub fn apply_snapshot(&mut self, snapshot: &DepthSnapshot) -> &SyncState {
-        if !matches!(self.state, SyncState::Buffering) {
-            return &self.state;
-        }
-
-        let mut new_book = OrderBook::new();
-        for raw in &snapshot.bids {
-            match parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS) {
-                Ok(level) => new_book.update_bid(level.price, level.qty),
-                Err(e) => {
-                    self.buffer.clear();
-                    self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-                    return &self.state;
-                }
-            }
-        }
-        for raw in &snapshot.asks {
-            match parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS) {
-                Ok(level) => new_book.update_ask(level.price, level.qty),
-                Err(e) => {
-                    self.buffer.clear();
-                    self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-                    return &self.state;
-                }
-            }
-        }
-
-        // Ham snapshot tek başına geçerli olmalı: tampondaki deltalar boş veya çapraz bir
-        // snapshot'ı maskeleyip eksik defteri Synced gösterebilir.
-        if let Err(reason) = Self::check_book_invariant(&new_book) {
-            self.buffer.clear();
-            self.state = SyncState::NeedsResync(reason);
-            return &self.state;
-        }
-
-        // u < lastUpdateId olan eski paketleri at
-        while let Some(front) = self.buffer.front() {
-            if front.final_update_id < snapshot.last_update_id {
-                self.buffer.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // Tampon boşsa snapshot daha yenidir: yoldaki köprü paketini bekle
-        let first = match self.buffer.pop_front() {
-            Some(ev) => ev,
-            None => {
-                self.book = new_book;
-                self.bridge_skipped = 0;
-                self.state = SyncState::AwaitingBridge {
-                    snapshot_id: snapshot.last_update_id,
-                };
-                return &self.state;
-            }
-        };
-
-        if first.first_update_id > first.final_update_id {
-            self.buffer.clear();
-            self.state = SyncState::NeedsResync(ResyncReason::InvalidSequenceOrder {
-                last_u: None,
-                first_u: first.first_update_id,
-                final_u: first.final_update_id,
-            });
-            return &self.state;
-        }
-
-        if first.prev_final_update_id > snapshot.last_update_id
-            || first.final_update_id < snapshot.last_update_id
-        {
-            self.buffer.clear();
-            self.state = SyncState::NeedsResync(ResyncReason::StaleSnapshot {
-                snapshot_id: snapshot.last_update_id,
-                first_event_u: first.first_update_id,
-            });
-            return &self.state;
-        }
-
-        if let Err(e) = new_book.apply_raw_update(&first) {
-            self.buffer.clear();
-            self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-            return &self.state;
-        }
-        let mut last_u = first.final_update_id;
-
-        while let Some(next_event) = self.buffer.pop_front() {
-            if next_event.prev_final_update_id != last_u {
-                self.buffer.clear();
-                self.state = SyncState::NeedsResync(ResyncReason::SequenceGap {
-                    expected_pu: last_u,
-                    actual_pu: next_event.prev_final_update_id,
-                });
-                return &self.state;
-            }
-
-            if next_event.first_update_id <= last_u
-                || next_event.final_update_id < next_event.first_update_id
-            {
-                self.buffer.clear();
-                self.state = SyncState::NeedsResync(ResyncReason::InvalidSequenceOrder {
-                    last_u: Some(last_u),
-                    first_u: next_event.first_update_id,
-                    final_u: next_event.final_update_id,
-                });
-                return &self.state;
-            }
-
-            if let Err(e) = new_book.apply_raw_update(&next_event) {
-                self.buffer.clear();
-                self.state = SyncState::NeedsResync(ResyncReason::ParseError(e));
-                return &self.state;
-            }
-            last_u = next_event.final_update_id;
-        }
-
-        if let Err(reason) = Self::check_book_invariant(&new_book) {
-            self.state = SyncState::NeedsResync(reason);
-            return &self.state;
-        }
-
-        self.book = new_book;
-        self.state = SyncState::Synced { last_u };
         &self.state
     }
+
+    /// Snapshot'ı tampondaki deltalarla birleştirir; `Buffering` dışında etkisizdir.
+    pub fn apply_snapshot(&mut self, snapshot: &DepthSnapshot) -> &SyncState {
+        if matches!(self.state, SyncState::Buffering) {
+            match self.replay_buffer(snapshot) {
+                Ok(state) => self.state = state,
+                Err(reason) => self.fail(reason),
+            }
+        }
+        &self.state
+    }
+
+    /// Hatalı veriyle devam edilmez: defter ve tampon boşaltılır.
+    fn fail(&mut self, reason: ResyncReason) {
+        self.reset();
+        self.state = SyncState::NeedsResync(reason);
+    }
+
+    fn advance(&mut self, event: RawDepthUpdate) -> Result<(), ResyncReason> {
+        match self.state {
+            SyncState::NeedsResync(_) => {}
+            _ if !event.has_expected_header() => {
+                return Err(ResyncReason::InvalidMessageMeta {
+                    event_type: event.event_type,
+                    symbol: event.symbol,
+                });
+            }
+            SyncState::Buffering => {
+                if self.buffer.len() >= self.max_buffer_size {
+                    return Err(ResyncReason::BufferOverflow {
+                        max_size: self.max_buffer_size,
+                    });
+                }
+                self.buffer.push_back(event);
+            }
+            SyncState::AwaitingBridge { snapshot_id } if event.final_update_id < snapshot_id => {
+                if self.bridge_skipped >= self.max_buffer_size {
+                    return Err(ResyncReason::BridgeOverflow {
+                        snapshot_id,
+                        max_skipped: self.max_buffer_size,
+                    });
+                }
+                self.bridge_skipped += 1;
+            }
+            SyncState::AwaitingBridge { snapshot_id } => {
+                check_bridge(&event, snapshot_id)?;
+                self.apply_to_book(&event)?;
+            }
+            SyncState::Synced { last_u } => {
+                check_next(&event, last_u)?;
+                self.apply_to_book(&event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_to_book(&mut self, event: &RawDepthUpdate) -> Result<(), ResyncReason> {
+        self.book.apply_raw_update(event)?;
+        check_book(&self.book)?;
+        self.state = SyncState::Synced {
+            last_u: event.final_update_id,
+        };
+        Ok(())
+    }
+
+    fn replay_buffer(&mut self, snapshot: &DepthSnapshot) -> Result<SyncState, ResyncReason> {
+        let snapshot_id = snapshot.last_update_id;
+        let mut book = OrderBook::new();
+        for raw in &snapshot.bids {
+            let level = parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS)?;
+            book.update_bid(level.price, level.qty);
+        }
+        for raw in &snapshot.asks {
+            let level = parse_level(raw, PRICE_DECIMALS, QTY_DECIMALS)?;
+            book.update_ask(level.price, level.qty);
+        }
+        // Ham snapshot tek başına geçerli olmalı: tampondaki deltalar boş veya çapraz bir
+        // snapshot'ı maskeleyip eksik defteri Synced gösterebilir.
+        check_book(&book)?;
+
+        let mut last_u = None;
+        for event in std::mem::take(&mut self.buffer) {
+            match last_u {
+                // Snapshot'ın zaten içerdiği eski paketler
+                None if event.final_update_id < snapshot_id => continue,
+                None => check_bridge(&event, snapshot_id)?,
+                Some(last_u) => check_next(&event, last_u)?,
+            }
+            book.apply_raw_update(&event)?;
+            last_u = Some(event.final_update_id);
+        }
+        check_book(&book)?;
+
+        self.book = book;
+        Ok(match last_u {
+            Some(last_u) => SyncState::Synced { last_u },
+            // Snapshot tampondan daha yeni: yoldaki köprü paketi beklenir
+            None => SyncState::AwaitingBridge { snapshot_id },
+        })
+    }
+}
+
+fn check_book(book: &OrderBook) -> Result<(), ResyncReason> {
+    match (book.best_bid(), book.best_ask()) {
+        (Some(bid), Some(ask)) if bid.price < ask.price => Ok(()),
+        (bid, ask) => Err(ResyncReason::CrossedOrEmptyBook {
+            best_bid: bid.map(|b| b.price),
+            best_ask: ask.map(|a| a.price),
+        }),
+    }
+}
+
+/// Snapshot'a bağlanan ilk paket. Sıra numaraları diğer paritelerle paylaşıldığından `U`,
+/// snapshot'tan büyük olabilir; arada kayıp olmadığını `pu <= lastUpdateId` gösterir.
+fn check_bridge(event: &RawDepthUpdate, snapshot_id: u64) -> Result<(), ResyncReason> {
+    if event.first_update_id > event.final_update_id {
+        return Err(ResyncReason::InvalidSequenceOrder {
+            last_u: None,
+            first_u: event.first_update_id,
+            final_u: event.final_update_id,
+        });
+    }
+    if event.prev_final_update_id > snapshot_id {
+        return Err(ResyncReason::StaleSnapshot {
+            snapshot_id,
+            first_event_u: event.first_update_id,
+        });
+    }
+    Ok(())
+}
+
+/// Sonraki her paket, bir öncekinin bittiği yerden devam etmelidir.
+fn check_next(event: &RawDepthUpdate, last_u: u64) -> Result<(), ResyncReason> {
+    if event.prev_final_update_id != last_u {
+        return Err(ResyncReason::SequenceGap {
+            expected_pu: last_u,
+            actual_pu: event.prev_final_update_id,
+        });
+    }
+    if event.first_update_id <= last_u || event.final_update_id < event.first_update_id {
+        return Err(ResyncReason::InvalidSequenceOrder {
+            last_u: Some(last_u),
+            first_u: event.first_update_id,
+            final_u: event.final_update_id,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

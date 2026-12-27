@@ -2,6 +2,11 @@
 name = "l2-stream"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "Binance Futures BTCUSDT emir defterini izleyip Parquet'e kaydeden motor"
+license = "MIT"
+repository = "https://github.com/zanairi/l2-stream"
+publish = false
 
 [dependencies]
 arrow-array = { version = "60.2.0", default-features = false }
@@ -12,9 +17,9 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 # Yalnızca oturum testlerindeki yerel sahte borsa (127.0.0.1) için
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["net", "io-util"] }
+tokio = { version = "1.55.0", features = ["io-util"] }

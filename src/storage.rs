@@ -31,6 +31,7 @@ pub enum StorageError {
     Io(std::io::Error),
     Arrow(ArrowError),
     Parquet(ParquetError),
+    AlreadyRunning(PathBuf),
     WorkerPanicked,
 }
 
@@ -40,6 +41,11 @@ impl fmt::Display for StorageError {
             Self::Io(e) => write!(f, "Disk G/Ç hatası: {e}"),
             Self::Arrow(e) => write!(f, "Arrow sütun hatası: {e}"),
             Self::Parquet(e) => write!(f, "Parquet yazım hatası: {e}"),
+            Self::AlreadyRunning(dir) => write!(
+                f,
+                "{} klasörüne yazan başka bir motor zaten çalışıyor",
+                dir.display()
+            ),
             Self::WorkerPanicked => {
                 write!(f, "Parquet yazıcı iş parçacığı beklenmedik biçimde çöktü")
             }
@@ -293,6 +299,7 @@ pub struct StorageHandle {
 impl StorageHandle {
     pub fn spawn(config: StorageConfig) -> Result<Self, StorageError> {
         fs::create_dir_all(&config.data_dir)?;
+        let dir_lock = lock_data_dir(&config.data_dir, &config.symbol_prefix)?;
         let orphaned_tmp_files = clear_orphaned_tmp_files(&config.data_dir, &config.symbol_prefix)?;
         let cap = config.channel_capacity.max(1);
         let (tx, rx) = mpsc::channel(cap);
@@ -301,7 +308,11 @@ impl StorageHandle {
 
         let handle = thread::Builder::new()
             .name("parquet-writer".to_string())
-            .spawn(move || run_writer_loop(config, rx, worker_telemetry))?;
+            .spawn(move || {
+                // Kilit, son parça mühürlenene kadar yazıcı thread'inde kalır.
+                let _dir_lock = dir_lock;
+                run_writer_loop(config, rx, worker_telemetry)
+            })?;
 
         Ok(Self {
             sender: Some(tx),
@@ -478,7 +489,7 @@ impl ColumnarBatchBuffer {
     }
 }
 
-struct ActiveHourlyWriter {
+struct PartWriter {
     hour_key: String,
     tmp_path: PathBuf,
     final_path: PathBuf,
@@ -487,7 +498,7 @@ struct ActiveHourlyWriter {
     opened_at: Instant,
 }
 
-impl ActiveHourlyWriter {
+impl PartWriter {
     fn open(
         data_dir: &Path,
         symbol_prefix: &str,
@@ -527,13 +538,46 @@ impl ActiveHourlyWriter {
             .map_err(|e| StorageError::Io(e.into_error()))?;
         file.sync_all()?;
         fs::rename(&self.tmp_path, &self.final_path)?;
+        sync_parent_dir(&self.final_path)?;
         Ok(self.final_path)
     }
 }
 
+/// Yeniden adlandırma ancak klasör de fsync edilince elektrik kesintisine dayanır.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match File::open(dir)?.sync_all() {
+        // Bazı dosya sistemleri klasör fsync'ini desteklemez; dosyanın içeriği zaten diskte.
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Klasöre aynı anda tek motorun yazmasını sağlar; ikinci motor satırları çoğaltır ve parça
+/// dosyalarını ezebilirdi. Süreç nasıl ölürse ölsün kilidi işletim sistemi bırakır.
+fn lock_data_dir(data_dir: &Path, symbol_prefix: &str) -> Result<File, StorageError> {
+    let lock_file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join(format!(".{symbol_prefix}.lock")))?;
+    match lock_file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(StorageError::AlreadyRunning(data_dir.to_path_buf())),
+        // Kilit desteklemeyen dosya sisteminde kayıt kilitsiz sürer.
+        Ok(()) | Err(TryLockError::Error(_)) => Ok(lock_file),
+    }
+}
+
 /// Önceki çalışmadan kalan yarım `.parquet.tmp` dosyalarını ayıklar: boş olanları siler,
-/// diğerlerini `.corrupt.<unix_ts>.tmp` adıyla ayırır. Kilitli dosyayı hâlâ yazan başka bir
-/// süreç vardır; ona dokunulmaz.
+/// diğerlerini `.corrupt.<unix_ts>.tmp` adıyla ayırır. Klasör kilidi alındıktan sonra çağrılır.
 fn clear_orphaned_tmp_files(data_dir: &Path, symbol_prefix: &str) -> Result<usize, StorageError> {
     let quarantine_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -553,11 +597,7 @@ fn clear_orphaned_tmp_files(data_dir: &Path, symbol_prefix: &str) -> Result<usiz
             continue;
         };
 
-        let file = File::open(&path)?;
-        if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
-            continue;
-        }
-        if file.metadata()?.len() == 0 {
+        if fs::metadata(&path)?.len() == 0 {
             fs::remove_file(&path)?;
         } else {
             fs::rename(
@@ -589,12 +629,7 @@ fn create_next_part(
 
         if !final_path.exists() {
             match File::create_new(&tmp_path) {
-                Ok(file) => {
-                    // Kilit yalnızca aynı klasördeki ikinci sürecin bu dosyayı yetim sanmasını önler
-                    // ve süreç ölünce düşer; dosya sistemi desteklemiyorsa kayıt kilitsiz sürer.
-                    let _ = file.try_lock();
-                    return Ok((file, tmp_path, final_path));
-                }
+                Ok(file) => return Ok((file, tmp_path, final_path)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
@@ -605,7 +640,7 @@ fn create_next_part(
 
 fn flush_buffer(
     buffer: &mut ColumnarBatchBuffer,
-    active: &mut Option<ActiveHourlyWriter>,
+    active: &mut Option<PartWriter>,
     schema: &Arc<Schema>,
     telemetry: &StorageTelemetry,
 ) -> Result<(), StorageError> {
@@ -625,7 +660,7 @@ fn flush_buffer(
 
 fn seal_active_writer(
     buffer: &mut ColumnarBatchBuffer,
-    active: &mut Option<ActiveHourlyWriter>,
+    active: &mut Option<PartWriter>,
     schema: &Arc<Schema>,
     telemetry: &StorageTelemetry,
 ) -> Result<(), StorageError> {
@@ -647,7 +682,7 @@ fn run_writer_loop(
     let schema = book_arrow_schema();
     let batch_cap = config.batch_max_rows.max(1);
     let mut buffer = ColumnarBatchBuffer::with_capacity(batch_cap);
-    let mut active_writer: Option<ActiveHourlyWriter> = None;
+    let mut active_writer: Option<PartWriter> = None;
     let mut last_flush = Instant::now();
 
     while let Some(first_event) = rx.blocking_recv() {
@@ -666,7 +701,7 @@ fn run_writer_loop(
                     }
 
                     if active_writer.is_none() {
-                        let new_writer = ActiveHourlyWriter::open(
+                        let new_writer = PartWriter::open(
                             &config.data_dir,
                             &config.symbol_prefix,
                             &rec_hour,
@@ -880,6 +915,65 @@ mod tests {
     }
 
     #[test]
+    fn every_column_holds_its_own_field() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("columns")?;
+        // Her alan farklı değerde: iki sütun yer değiştirirse test kalır.
+        let rec = BookRecord {
+            exchange_event_ts_ms: 1,
+            local_recv_ts_us: 2,
+            final_update_id: 3,
+            resync_epoch: 4,
+            best_bid: 5,
+            best_ask: 6,
+            spread: 7,
+            imbalance_5: Some(8.0),
+            ofi: 9,
+            internal_latency_us: 10,
+            bid_prices: [11, 12, 13, 14, 15],
+            bid_qtys: [16, 17, 18, 19, 20],
+            ask_prices: [21, 22, 23, 24, 25],
+            ask_qtys: [26, 27, 28, 29, 30],
+        };
+        let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
+        assert!(handle.try_record(rec));
+        handle.shutdown()?;
+
+        let batches = read_parquet_batches(&tmp.path.join("btcusdt_1970-01-01_00.parquet"))?;
+        let mut names = [
+            "exchange_event_ts_ms",
+            "local_recv_ts_us",
+            "final_update_id",
+            "resync_epoch",
+            "best_bid",
+            "best_ask",
+            "spread",
+            "imbalance_5",
+            "ofi",
+            "internal_latency_us",
+        ]
+        .map(String::from)
+        .to_vec();
+        for group in ["bid_p", "bid_q", "ask_p", "ask_q"] {
+            names.extend((1..=TOP_LEVELS).map(|level| format!("{group}{level}")));
+        }
+        assert_eq!(batches[0].num_columns(), names.len());
+        for (expected, name) in (1_i64..).zip(&names) {
+            let column = batches[0].column_by_name(name).ok_or("sütun yok")?;
+            let column = column.as_any();
+            let value = if let Some(c) = column.downcast_ref::<Int64Array>() {
+                c.value(0)
+            } else if let Some(c) = column.downcast_ref::<UInt64Array>() {
+                c.value(0) as i64
+            } else {
+                let c = column.downcast_ref::<Float64Array>().ok_or("sütun türü")?;
+                c.value(0) as i64
+            };
+            assert_eq!(value, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hourly_rotation_seals_previous_hour_and_opens_new_tmp()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("rotation")?;
@@ -1050,6 +1144,7 @@ mod tests {
         for entry in fs::read_dir(dir)? {
             names.push(entry?.file_name().to_string_lossy().into_owned());
         }
+        names.retain(|name| !name.ends_with(".lock"));
         names.sort();
         Ok(names)
     }
@@ -1230,9 +1325,6 @@ mod tests {
         write("btcusdt_2026-12-23_21.parquet", "muhurlu")?;
         write("ethusdt_2026-12-23_23.parquet.tmp", "baska")?;
         write("btcusdt_2026-12-23_20.corrupt.1.tmp", "eski")?;
-        // Aynı klasöre yazan başka bir sürecin henüz boş olan açık dosyası.
-        let live = File::create(tmp.path.join("btcusdt_2026-12-24_00.parquet.tmp"))?;
-        live.try_lock()?;
 
         let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
         assert_eq!(handle.orphaned_tmp_files(), 2);
@@ -1253,8 +1345,7 @@ mod tests {
             [
                 "btcusdt_2026-12-23_20.corrupt.1.tmp",
                 "btcusdt_2026-12-23_21.parquet",
-                "btcusdt_2026-12-24_00.parquet.tmp",
-                "btcusdt_2026-12-24_00_part02.parquet",
+                "btcusdt_2026-12-24_00.parquet",
                 "ethusdt_2026-12-23_23.parquet.tmp",
             ]
         );
@@ -1262,19 +1353,24 @@ mod tests {
     }
 
     #[test]
-    fn open_part_is_locked_against_a_second_process() -> Result<(), Box<dyn std::error::Error>> {
+    fn second_engine_on_same_folder_is_refused() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempTestDir::new("lock")?;
         let first = StorageHandle::spawn(idle_config(&tmp.path))?;
         assert!(first.try_record(sample(1)));
-        let open_part = tmp.path.join("btcusdt_2026-12-24_00.parquet.tmp");
         let tel = Arc::clone(first.telemetry());
         wait_until("ilk dosya açılmalı", || tel.active_file() != "NONE")?;
 
-        let second = StorageHandle::spawn(idle_config(&tmp.path))?;
-        assert_eq!(second.orphaned_tmp_files(), 0);
-        assert!(open_part.exists());
-        second.shutdown()?;
+        let refused = StorageHandle::spawn(idle_config(&tmp.path)).err();
+        assert!(matches!(refused, Some(StorageError::AlreadyRunning(dir)) if dir == tmp.path));
+        // Reddedilen motor, çalışanın açık dosyasına dokunmamalı.
+        assert_eq!(
+            file_names(&tmp.path)?,
+            ["btcusdt_2026-12-24_00.parquet.tmp"]
+        );
+
+        // Kapanan motor kilidi bırakır.
         first.shutdown()?;
+        StorageHandle::spawn(idle_config(&tmp.path))?.shutdown()?;
         assert_eq!(
             row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?,
             1
@@ -1306,7 +1402,7 @@ mod tests {
             let mut buffer = ColumnarBatchBuffer::with_capacity(1);
             buffer.push(&sample(1));
             let file = File::options().write(true).open(device)?;
-            let mut writer = ActiveHourlyWriter {
+            let mut writer = PartWriter {
                 hour_key: String::new(),
                 tmp_path: tmp_path.clone(),
                 final_path: final_path.clone(),
@@ -1331,7 +1427,7 @@ mod tests {
         assert!(!handle.is_writer_dead());
 
         // Klasörün yerini dosya alınca yazıcı ilk kayıtta hata verir.
-        fs::remove_dir(&dir)?;
+        fs::remove_dir_all(&dir)?;
         fs::write(&dir, "")?;
         assert!(handle.try_record(sample(1)));
         wait_until("yazıcının ölümü görülmeli", || {

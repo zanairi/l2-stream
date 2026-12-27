@@ -1,14 +1,18 @@
+//! Kaydedilmiş Parquet dosyalarını okuyup doğrular.
+//!
+//! `cargo run --release --example inspect_parquet -- [klasör veya dosya]` (varsayılan: `data`)
+
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, UInt64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-fn inspect_file(path: &Path) -> Result<usize, Box<dyn Error>> {
-    let mut raw = File::open(path)?;
+fn inspect_file(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Error>> {
+    let mut raw = File::open(path).map_err(|e| format!("{} açılamadı: {e}", path.display()))?;
     let size_bytes = raw.metadata()?.len();
     if size_bytes < 8 {
         return Err(format!("Dosya çok küçük ({size_bytes} bayt): {}", path.display()).into());
@@ -122,19 +126,20 @@ fn inspect_file(path: &Path) -> Result<usize, Box<dyn Error>> {
         total_rows += rows;
     }
 
-    println!(
+    writeln!(
+        out,
         "[OK] {} | boyut={}B | row_groups={} | sütun={} | satır={}",
         path.display(),
         size_bytes,
         num_row_groups,
         num_cols,
         total_rows
-    );
+    )?;
     if let Some(first) = first_sample {
-        println!("     ilk satır -> {first}");
+        writeln!(out, "     ilk satır -> {first}")?;
     }
     if let Some(last) = last_sample {
-        println!("     son satır -> {last}");
+        writeln!(out, "     son satır -> {last}")?;
     }
 
     Ok(total_rows)
@@ -169,8 +174,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     parquet_files.sort();
     tmp_files.sort();
 
-    if !tmp_files.is_empty() {
-        return Err(format!("Mühürlenmemiş .tmp dosyası bulundu: {tmp_files:?}").into());
+    // println! kapalı pipe'ta (`| head`) panikler; writeln! hatayı döndürür.
+    let mut out = std::io::stdout().lock();
+    for file in &tmp_files {
+        writeln!(
+            out,
+            "[ATLANDI] {} | mühürlenmemiş: motor hâlâ yazıyor veya ani sonlanmadan kalmış",
+            file.display()
+        )?;
     }
     if parquet_files.is_empty() {
         return Err("Doğrulanacak .parquet dosyası bulunamadı.".into());
@@ -178,11 +189,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut grand_total = 0_usize;
     for file in &parquet_files {
-        grand_total += inspect_file(file)?;
+        grand_total += inspect_file(file, &mut out)?;
     }
-    println!(
-        "\n[DOĞRULAMA BAŞARILI] {} dosya incelendi, kalan .tmp=0, toplam okunan satır={grand_total}",
-        parquet_files.len()
-    );
+    writeln!(
+        out,
+        "\n[DOĞRULAMA BAŞARILI] {} dosya incelendi, atlanan .tmp={}, toplam okunan satır={grand_total}",
+        parquet_files.len(),
+        tmp_files.len()
+    )?;
     Ok(())
 }

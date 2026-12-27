@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -454,6 +458,82 @@ async fn shutdown_signal_ends_synced_session_and_seals_every_row() -> TestResult
     Ok(())
 }
 
+/// Kapanıştan sonra klasördeki tek Parquet dosyasını okur.
+fn read_sealed_file(engine: &mut Engine) -> Result<RecordBatch, Box<dyn Error + Send + Sync>> {
+    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    storage.shutdown()?;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&engine.data_dir)? {
+        files.push(entry?.path());
+    }
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "parquet"));
+    assert_eq!(files.len(), 1, "{files:?}");
+    let file = std::fs::File::open(&files[0])?;
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+    Ok(reader.next().ok_or("dosya boş")??)
+}
+
+#[tokio::test]
+async fn recorded_rows_match_the_packets_sent_by_the_exchange() -> TestResult {
+    let (ws_listener, ws_url) = bind("ws").await?;
+    let (rest_listener, rest_url) = bind("http").await?;
+    let served = spawn_http(rest_listener, snapshot(SNAPSHOT_ID, "45000.00", "45000.10"));
+    tokio::spawn(async move {
+        let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
+        // Alış 1 -> 3; satış 1 -> 2.5; yeni en iyi alış 45000.05 x 4
+        for packet in [
+            r#"{"e":"depthUpdate","E":7001,"s":"BTCUSDT","U":121,"u":130,"pu":120,"b":[["45000.00","3.000"]],"a":[]}"#,
+            r#"{"e":"depthUpdate","E":7002,"s":"BTCUSDT","U":131,"u":140,"pu":130,"b":[],"a":[["45000.10","2.500"]]}"#,
+            r#"{"e":"depthUpdate","E":7003,"s":"BTCUSDT","U":141,"u":150,"pu":140,"b":[["45000.05","4.000"]],"a":[]}"#,
+        ] {
+            ws.send(Message::text(packet)).await?;
+        }
+        ws.send(Message::Close(None)).await?;
+        while let Some(Ok(_)) = ws.next().await {}
+        TestResult::Ok(())
+    });
+
+    let mut engine = Engine::new()?;
+    let before = now_unix_micros();
+    engine.run(&ws_url, &rest_url).await?;
+    let after = now_unix_micros();
+    let rows = read_sealed_file(&mut engine)?;
+
+    let signed = |name: &str| rows[name].as_primitive::<Int64Type>().values().to_vec();
+    let unsigned = |name: &str| rows[name].as_primitive::<UInt64Type>().values().to_vec();
+    assert_eq!(signed("exchange_event_ts_ms"), [7001, 7002, 7003]);
+    assert_eq!(unsigned("final_update_id"), [130, 140, 150]);
+    assert_eq!(unsigned("resync_epoch"), [1, 1, 1]);
+    assert_eq!(signed("best_bid"), [4_500_000, 4_500_000, 4_500_005]);
+    assert_eq!(signed("best_ask"), [4_500_010, 4_500_010, 4_500_010]);
+    assert_eq!(signed("spread"), [10, 10, 5]);
+    assert_eq!(signed("ofi"), [2_000, -1_500, 4_000]);
+    assert_eq!(signed("bid_q1"), [3_000, 3_000, 4_000]);
+    assert_eq!(signed("bid_p2"), [0, 0, 4_500_000]);
+    assert_eq!(signed("ask_q1"), [1_000, 2_500, 2_500]);
+    assert_eq!(
+        rows["imbalance_5"].as_primitive::<Float64Type>().values()[..],
+        [2.0 / 4.0, 0.5 / 5.5, 4.5 / 9.5]
+    );
+    let received = signed("local_recv_ts_us");
+    assert!(received.is_sorted());
+    assert!(before <= received[0] && received[2] <= after);
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_part_is_sealed_while_connected() -> TestResult {
+    let (ws_url, rest_url) = spawn_live_exchange(3).await?;
+    let mut engine = Engine::with_part_max_age(Duration::from_millis(500))?;
+    shutdown_after(&engine, Duration::from_millis(2_500));
+    let control = engine.run_control(&ws_url, &rest_url).await?;
+    assert!(matches!(control, SessionControl::Shutdown));
+    // Yazıcı kapatılmadan bakılır: mühürleyen kapanış değil, oturumdaki tick olmalı.
+    let storage = engine.storage.as_ref().ok_or("storage kapalı")?;
+    assert_eq!(storage.telemetry().sealed_rows(), 3);
+    Ok(())
+}
+
 #[tokio::test]
 async fn shutdown_signal_interrupts_pending_snapshot() -> TestResult {
     let (ws_listener, ws_url) = bind("ws").await?;
@@ -521,7 +601,7 @@ async fn dead_writer_ends_session_and_retry_wait() -> TestResult {
     let (ws_url, rest_url) = spawn_live_exchange(3).await?;
     let mut engine = Engine::new()?;
     // Klasörün yerini dosya alınca yazıcı ilk kayıtta hata verir.
-    std::fs::remove_dir(&engine.data_dir)?;
+    std::fs::remove_dir_all(&engine.data_dir)?;
     std::fs::write(&engine.data_dir, "")?;
 
     let control = engine.run_control(&ws_url, &rest_url).await?;
