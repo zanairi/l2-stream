@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs::{self, File, TryLockError};
+use std::io::{BufWriter, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,9 @@ pub const TOP_LEVELS: usize = 5;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_ROWS: usize = 1_024;
 pub const DEFAULT_BATCH_MAX_AGE: Duration = Duration::from_secs(5);
+// Parquet footer'ı yalnızca dosya kapanırken yazılır ve footer'sız dosya okunamaz; bu yüzden
+// çökmede kaybedilebilecek en uzun süre budur.
+pub const DEFAULT_PART_MAX_AGE: Duration = Duration::from_secs(300);
 pub const DEFAULT_SYMBOL_PREFIX: &str = "btcusdt";
 
 #[derive(Debug)]
@@ -174,7 +177,7 @@ pub fn utc_hour_key(ts_us: i64) -> String {
     let hour = (secs_of_day / 3_600) as u32;
 
     let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
@@ -194,6 +197,7 @@ pub struct StorageConfig {
     pub channel_capacity: usize,
     pub batch_max_rows: usize,
     pub batch_max_age: Duration,
+    pub part_max_age: Duration,
 }
 
 impl StorageConfig {
@@ -204,6 +208,7 @@ impl StorageConfig {
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             batch_max_rows: DEFAULT_BATCH_MAX_ROWS,
             batch_max_age: DEFAULT_BATCH_MAX_AGE,
+            part_max_age: DEFAULT_PART_MAX_AGE,
         }
     }
 }
@@ -211,6 +216,7 @@ impl StorageConfig {
 #[derive(Debug)]
 pub struct StorageTelemetry {
     written_rows: AtomicU64,
+    sealed_rows: AtomicU64,
     dropped_records: AtomicU64,
     active_file: Mutex<String>,
 }
@@ -219,6 +225,7 @@ impl Default for StorageTelemetry {
     fn default() -> Self {
         Self {
             written_rows: AtomicU64::new(0),
+            sealed_rows: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
             active_file: Mutex::new("NONE".to_string()),
         }
@@ -230,12 +237,22 @@ impl StorageTelemetry {
         Self::default()
     }
 
+    /// Parquet kodlayıcısına verilen satırlar; dosya mühürlenene kadar yalnızca bellektedir.
     pub fn written_rows(&self) -> u64 {
         self.written_rows.load(Ordering::Relaxed)
     }
 
+    /// `fsync` edilip `.parquet` adını almış dosyalardaki satırlar; çökmeden etkilenmez.
+    pub fn sealed_rows(&self) -> u64 {
+        self.sealed_rows.load(Ordering::Relaxed)
+    }
+
     pub fn dropped_records(&self) -> u64 {
         self.dropped_records.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_dropped(&self) {
+        self.dropped_records.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn active_file(&self) -> String {
@@ -268,11 +285,13 @@ pub struct StorageHandle {
     sender: Option<mpsc::Sender<StorageEvent>>,
     telemetry: Arc<StorageTelemetry>,
     worker: Option<JoinHandle<Result<(), StorageError>>>,
+    orphaned_tmp_files: usize,
 }
 
 impl StorageHandle {
     pub fn spawn(config: StorageConfig) -> Result<Self, StorageError> {
         fs::create_dir_all(&config.data_dir)?;
+        let orphaned_tmp_files = clear_orphaned_tmp_files(&config.data_dir, &config.symbol_prefix)?;
         let cap = config.channel_capacity.max(1);
         let (tx, rx) = mpsc::channel(cap);
         let telemetry = Arc::new(StorageTelemetry::new());
@@ -286,7 +305,18 @@ impl StorageHandle {
             sender: Some(tx),
             telemetry,
             worker: Some(handle),
+            orphaned_tmp_files,
         })
+    }
+
+    /// Önceki çalışmadan yarım kalmış ve açılışta ayıklanmış `.parquet.tmp` sayısı.
+    pub fn orphaned_tmp_files(&self) -> usize {
+        self.orphaned_tmp_files
+    }
+
+    /// Yazıcı thread'i hata veya panikle bittiyse kanalın alıcı ucu düşmüştür.
+    pub fn is_writer_dead(&self) -> bool {
+        self.sender.as_ref().is_none_or(mpsc::Sender::is_closed)
     }
 
     pub fn telemetry(&self) -> &Arc<StorageTelemetry> {
@@ -297,24 +327,20 @@ impl StorageHandle {
     /// Kanal doluysa veya kapalıysa `dropped_records` sayacını atomik olarak artırır.
     pub fn try_record(&self, record: BookRecord) -> bool {
         let Some(tx) = &self.sender else {
-            self.telemetry
-                .dropped_records
-                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.count_dropped();
             return false;
         };
 
         match tx.try_send(StorageEvent::Record(record)) {
             Ok(()) => true,
             Err(_) => {
-                self.telemetry
-                    .dropped_records
-                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry.count_dropped();
                 false
             }
         }
     }
 
-    /// Zaman eşikli toplu yazımı tetiklemek için periyodik sinyal gönderir.
+    /// Zaman eşikli toplu yazımı ve mühürlemeyi tetiklemek için periyodik sinyal gönderir.
     /// Kanal doluysa zaten tam kapasite yazım sürdüğünden sessizce yoksayılır.
     pub fn try_tick(&self) {
         if let Some(tx) = &self.sender {
@@ -375,10 +401,6 @@ impl ColumnarBatchBuffer {
 
     fn len(&self) -> usize {
         self.exchange_event_ts_ms.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.exchange_event_ts_ms.is_empty()
     }
 
     fn push(&mut self, rec: &BookRecord) {
@@ -455,6 +477,8 @@ struct ActiveHourlyWriter {
     tmp_path: PathBuf,
     final_path: PathBuf,
     writer: ArrowWriter<BufWriter<File>>,
+    rows: u64,
+    opened_at: Instant,
 }
 
 impl ActiveHourlyWriter {
@@ -465,9 +489,7 @@ impl ActiveHourlyWriter {
         schema: &Arc<Schema>,
     ) -> Result<Self, StorageError> {
         fs::create_dir_all(data_dir)?;
-        let (tmp_path, final_path) = resolve_target_paths(data_dir, symbol_prefix, hour_key);
-
-        let file = File::create(&tmp_path)?;
+        let (file, tmp_path, final_path) = create_next_part(data_dir, symbol_prefix, hour_key)?;
         let buffered = BufWriter::with_capacity(64 * 1024, file);
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
@@ -479,46 +501,94 @@ impl ActiveHourlyWriter {
             tmp_path,
             final_path,
             writer,
+            rows: 0,
+            opened_at: Instant::now(),
         })
     }
 
     fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), StorageError> {
         self.writer.write(batch)?;
+        self.rows += batch.num_rows() as u64;
         Ok(())
     }
 
+    // `.parquet` adı ancak footer yazılıp fsync başarılı olduktan sonra verilir.
     fn close_and_seal(self) -> Result<PathBuf, StorageError> {
-        self.writer.close()?;
-        if let Ok(f) = File::open(&self.tmp_path) {
-            let _ = f.sync_all();
-        }
+        let file = self
+            .writer
+            .into_inner()?
+            .into_inner()
+            .map_err(|e| StorageError::Io(e.into_error()))?;
+        file.sync_all()?;
         fs::rename(&self.tmp_path, &self.final_path)?;
         Ok(self.final_path)
     }
 }
 
-fn resolve_target_paths(data_dir: &Path, symbol_prefix: &str, hour_key: &str) -> (PathBuf, PathBuf) {
+/// Önceki çalışmadan kalan yarım `.parquet.tmp` dosyalarını ayıklar: boş olanları siler,
+/// diğerlerini `.corrupt.<unix_ts>.tmp` adıyla ayırır. Kilitli dosyayı hâlâ yazan başka bir
+/// süreç vardır; ona dokunulmaz.
+fn clear_orphaned_tmp_files(data_dir: &Path, symbol_prefix: &str) -> Result<usize, StorageError> {
     let quarantine_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs();
+    let name_prefix = format!("{symbol_prefix}_");
 
+    let mut cleared = 0;
+    for entry in fs::read_dir(data_dir)? {
+        let path = entry?.path();
+        let Some(stem) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.starts_with(&name_prefix))
+            .and_then(|name| name.strip_suffix(".parquet.tmp"))
+        else {
+            continue;
+        };
+
+        let file = File::open(&path)?;
+        if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+            continue;
+        }
+        if file.metadata()?.len() == 0 {
+            fs::remove_file(&path)?;
+        } else {
+            fs::rename(&path, data_dir.join(format!("{stem}.corrupt.{quarantine_ts}.tmp")))?;
+        }
+        cleared += 1;
+    }
+    Ok(cleared)
+}
+
+/// Saatin sıradaki boş parçasını açar; var olan hiçbir dosyanın üzerine yazmaz.
+fn create_next_part(
+    data_dir: &Path,
+    symbol_prefix: &str,
+    hour_key: &str,
+) -> Result<(File, PathBuf, PathBuf), StorageError> {
     let mut part: u32 = 1;
     loop {
+        // İki haneli numara, parçaların ada göre sıralandığında zaman sırasında kalmasını sağlar.
         let stem = if part == 1 {
             format!("{symbol_prefix}_{hour_key}")
         } else {
-            format!("{symbol_prefix}_{hour_key}_part{part}")
+            format!("{symbol_prefix}_{hour_key}_part{part:02}")
         };
         let final_path = data_dir.join(format!("{stem}.parquet"));
         let tmp_path = data_dir.join(format!("{stem}.parquet.tmp"));
 
         if !final_path.exists() {
-            if tmp_path.exists() {
-                let corrupt_path = data_dir.join(format!("{stem}.corrupt.{quarantine_ts}.tmp"));
-                let _ = fs::rename(&tmp_path, &corrupt_path);
+            match File::create_new(&tmp_path) {
+                Ok(file) => {
+                    // Kilit yalnızca aynı klasördeki ikinci sürecin bu dosyayı yetim sanmasını önler
+                    // ve süreç ölünce düşer; dosya sistemi desteklemiyorsa kayıt kilitsiz sürer.
+                    let _ = file.try_lock();
+                    return Ok((file, tmp_path, final_path));
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
-            return (tmp_path, final_path);
         }
         part = part.saturating_add(1);
     }
@@ -530,17 +600,33 @@ fn flush_buffer(
     schema: &Arc<Schema>,
     telemetry: &StorageTelemetry,
 ) -> Result<(), StorageError> {
-    if buffer.is_empty() {
+    let rows = buffer.len() as u64;
+    if rows == 0 {
         return Ok(());
     }
     let Some(writer) = active.as_mut() else {
         buffer.clear();
         return Ok(());
     };
-    let rows = buffer.len() as u64;
     let batch = buffer.build_and_clear(schema)?;
     writer.write_batch(&batch)?;
     telemetry.written_rows.fetch_add(rows, Ordering::Relaxed);
+    Ok(())
+}
+
+fn seal_active_writer(
+    buffer: &mut ColumnarBatchBuffer,
+    active: &mut Option<ActiveHourlyWriter>,
+    schema: &Arc<Schema>,
+    telemetry: &StorageTelemetry,
+) -> Result<(), StorageError> {
+    flush_buffer(buffer, active, schema, telemetry)?;
+    if let Some(writer) = active.take() {
+        let rows = writer.rows;
+        let sealed = writer.close_and_seal()?;
+        telemetry.sealed_rows.fetch_add(rows, Ordering::Relaxed);
+        telemetry.set_active_file(sealed.display().to_string());
+    }
     Ok(())
 }
 
@@ -566,11 +652,7 @@ fn run_writer_loop(
                         .is_some_and(|w| w.hour_key != rec_hour);
 
                     if needs_rotate {
-                        flush_buffer(&mut buffer, &mut active_writer, &schema, &telemetry)?;
-                        if let Some(old_writer) = active_writer.take() {
-                            let sealed = old_writer.close_and_seal()?;
-                            telemetry.set_active_file(sealed.display().to_string());
-                        }
+                        seal_active_writer(&mut buffer, &mut active_writer, &schema, &telemetry)?;
                         last_flush = Instant::now();
                     }
 
@@ -593,7 +675,14 @@ fn run_writer_loop(
                     }
                 }
                 StorageEvent::FlushTick => {
-                    if !buffer.is_empty() && last_flush.elapsed() >= config.batch_max_age {
+                    // Yaş burada denetlenir ki akış kesilse bile açık dosya mühürlensin.
+                    let part_expired = active_writer
+                        .as_ref()
+                        .is_some_and(|w| w.opened_at.elapsed() >= config.part_max_age);
+                    if part_expired {
+                        seal_active_writer(&mut buffer, &mut active_writer, &schema, &telemetry)?;
+                        last_flush = Instant::now();
+                    } else if last_flush.elapsed() >= config.batch_max_age {
                         flush_buffer(&mut buffer, &mut active_writer, &schema, &telemetry)?;
                         last_flush = Instant::now();
                     }
@@ -606,13 +695,7 @@ fn run_writer_loop(
         }
     }
 
-    flush_buffer(&mut buffer, &mut active_writer, &schema, &telemetry)?;
-    if let Some(final_writer) = active_writer.take() {
-        let sealed = final_writer.close_and_seal()?;
-        telemetry.set_active_file(sealed.display().to_string());
-    }
-
-    Ok(())
+    seal_active_writer(&mut buffer, &mut active_writer, &schema, &telemetry)
 }
 
 #[cfg(test)]
@@ -885,6 +968,7 @@ mod tests {
             sender: Some(tx),
             telemetry: Arc::clone(&telemetry),
             worker: None,
+            orphaned_tmp_files: 0,
         };
 
         let base_ts_us: i64 = 1_798_070_400_000_000;
@@ -906,6 +990,309 @@ mod tests {
         assert_eq!(telemetry.written_rows(), 4);
         assert_eq!(telemetry.dropped_records(), 6);
 
+        Ok(())
+    }
+
+    const TEN_YEARS: Duration = Duration::from_secs(315_360_000);
+    // 2026-12-24 00:00:00 UTC
+    const BASE_TS_US: i64 = 1_798_070_400_000_000;
+
+    /// Eşiklerin hiçbiri kendiliğinden tetiklenmez; her test yalnızca sınadığını açar.
+    fn idle_config(path: &Path) -> StorageConfig {
+        let mut cfg = StorageConfig::with_data_dir(path);
+        cfg.batch_max_rows = 1_000;
+        cfg.batch_max_age = TEN_YEARS;
+        cfg.part_max_age = TEN_YEARS;
+        cfg
+    }
+
+    fn sample(update_id: u64) -> BookRecord {
+        make_sample_record(BASE_TS_US + (update_id as i64) * 100_000, update_id, 0, None)
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() > deadline {
+                return Err(format!("5 saniyede gerçekleşmedi: {what}"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    fn file_names(dir: &Path) -> Result<Vec<String>, std::io::Error> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn row_count(path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(read_parquet_batches(path)?.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    #[test]
+    fn utc_hour_key_matches_calendar_for_every_day_until_2400() {
+        let is_leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let (mut year, mut month, mut day) = (1970_i64, 1_u32, 1_u32);
+        for days in 0..157_054_i64 {
+            let hour = days % 24;
+            let ts_us = ((days * 24 + hour) * 3_600 + 3_599) * 1_000_000 + 999_999;
+            assert_eq!(
+                utc_hour_key(ts_us),
+                format!("{year:04}-{month:02}-{day:02}_{hour:02}")
+            );
+            let month_len = match month {
+                2 if is_leap(year) => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            day += 1;
+            if day > month_len {
+                day = 1;
+                month += 1;
+            }
+            if month > 12 {
+                month = 1;
+                year += 1;
+            }
+        }
+        assert_eq!((year, month, day), (2400, 1, 1));
+        assert_eq!(utc_hour_key(-1), "1969-12-31_23");
+    }
+
+    #[test]
+    fn hour_comes_from_local_clock_and_files_sort_in_time_order() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("local_hour")?;
+        let mut rec = sample(1);
+        rec.local_recv_ts_us = BASE_TS_US;
+        rec.exchange_event_ts_ms = BASE_TS_US / 1_000 - 1;
+        for _ in 0..11 {
+            let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
+            assert!(handle.try_record(rec));
+            handle.shutdown()?;
+        }
+        let names = file_names(&tmp.path)?;
+        assert_eq!(names.len(), 11);
+        assert_eq!(names[0], "btcusdt_2026-12-24_00.parquet");
+        assert_eq!(names[1], "btcusdt_2026-12-24_00_part02.parquet");
+        assert_eq!(names[10], "btcusdt_2026-12-24_00_part11.parquet");
+        Ok(())
+    }
+
+    #[test]
+    fn restart_in_same_hour_keeps_the_sealed_file() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("restart")?;
+        for rows in [3_u64, 1] {
+            let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
+            for id in 1..=rows {
+                assert!(handle.try_record(sample(id)));
+            }
+            handle.shutdown()?;
+        }
+        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?, 3);
+        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tick_seals_expired_part_without_new_records() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("part_age")?;
+        let mut cfg = idle_config(&tmp.path);
+        cfg.part_max_age = Duration::ZERO;
+        let handle = StorageHandle::spawn(cfg)?;
+        let tel = Arc::clone(handle.telemetry());
+        let first = tmp.path.join("btcusdt_2026-12-24_00.parquet");
+
+        assert!(handle.try_record(sample(1)));
+        assert!(handle.try_record(sample(2)));
+        handle.try_tick();
+        wait_until("parça mühürlenmeli", || tel.sealed_rows() == 2)?;
+        // Motor hâlâ açıkken dosya okunabilir olmalı.
+        assert_eq!(row_count(&first)?, 2);
+        assert_eq!(file_names(&tmp.path)?, ["btcusdt_2026-12-24_00.parquet"]);
+        wait_until("etkin dosya mühürlü adı göstermeli", || {
+            tel.active_file() == first.display().to_string()
+        })?;
+
+        assert!(handle.try_record(sample(3)));
+        handle.shutdown()?;
+        assert_eq!(tel.sealed_rows(), 3);
+        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00_part02.parquet"))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn batches_reach_the_encoder_only_when_a_threshold_is_met() -> Result<(), Box<dyn std::error::Error>> {
+        // Hiçbir eşik dolmadan: kayıt da tick de yazmamalı.
+        let tmp = TempTestDir::new("thresholds")?;
+        let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
+        let tel = Arc::clone(handle.telemetry());
+        assert_eq!(tel.active_file(), "NONE");
+        assert!(handle.try_record(sample(1)));
+        handle.try_tick();
+        assert!(handle.try_record(sample(2)));
+        wait_until("dosya açılmalı", || tel.active_file().ends_with("_00.parquet.tmp"))?;
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!((tel.written_rows(), tel.sealed_rows()), (0, 0));
+        handle.shutdown()?;
+        assert_eq!((tel.written_rows(), tel.sealed_rows()), (2, 2));
+
+        // Satır eşiği.
+        let tmp = TempTestDir::new("threshold_rows")?;
+        let mut cfg = idle_config(&tmp.path);
+        cfg.batch_max_rows = 2;
+        let handle = StorageHandle::spawn(cfg)?;
+        for id in 1..=3 {
+            assert!(handle.try_record(sample(id)));
+        }
+        let tel = Arc::clone(handle.telemetry());
+        wait_until("satır eşiği yazmalı", || tel.written_rows() == 2)?;
+        handle.shutdown()?;
+
+        // Süre eşiği: önce kayıtla, sonra yalnızca tick ile.
+        let tmp = TempTestDir::new("threshold_age")?;
+        let mut cfg = idle_config(&tmp.path);
+        cfg.batch_max_age = Duration::ZERO;
+        let handle = StorageHandle::spawn(cfg)?;
+        assert!(handle.try_record(sample(1)));
+        let tel = Arc::clone(handle.telemetry());
+        wait_until("süre eşiği kayıtla yazmalı", || tel.written_rows() == 1)?;
+        handle.shutdown()?;
+
+        let tmp = TempTestDir::new("threshold_tick")?;
+        let mut cfg = idle_config(&tmp.path);
+        cfg.batch_max_age = Duration::from_millis(300);
+        let handle = StorageHandle::spawn(cfg)?;
+        assert!(handle.try_record(sample(1)));
+        let tel = Arc::clone(handle.telemetry());
+        wait_until("süre eşiği tick ile yazmalı", || {
+            handle.try_tick();
+            tel.written_rows() == 1
+        })?;
+        assert_eq!(tel.sealed_rows(), 0);
+        handle.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn startup_clears_orphaned_tmp_files_only() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("orphans")?;
+        let write = |name: &str, body: &str| fs::write(tmp.path.join(name), body);
+        write("btcusdt_2026-12-23_22.parquet.tmp", "")?;
+        write("btcusdt_2026-12-23_23.parquet.tmp", "yarim")?;
+        write("btcusdt_2026-12-23_21.parquet", "muhurlu")?;
+        write("ethusdt_2026-12-23_23.parquet.tmp", "baska")?;
+        write("btcusdt_2026-12-23_20.corrupt.1.tmp", "eski")?;
+        // Aynı klasöre yazan başka bir sürecin henüz boş olan açık dosyası.
+        let live = File::create(tmp.path.join("btcusdt_2026-12-24_00.parquet.tmp"))?;
+        live.try_lock()?;
+
+        let handle = StorageHandle::spawn(idle_config(&tmp.path))?;
+        assert_eq!(handle.orphaned_tmp_files(), 2);
+        assert!(handle.try_record(sample(1)));
+        handle.shutdown()?;
+
+        let names = file_names(&tmp.path)?;
+        let quarantined: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("btcusdt_2026-12-23_23.corrupt.") && n.ends_with(".tmp"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read_to_string(tmp.path.join(quarantined[0]))?, "yarim");
+        let mut rest: Vec<&str> = names.iter().map(String::as_str).collect();
+        rest.retain(|n| n != quarantined[0]);
+        assert_eq!(
+            rest,
+            [
+                "btcusdt_2026-12-23_20.corrupt.1.tmp",
+                "btcusdt_2026-12-23_21.parquet",
+                "btcusdt_2026-12-24_00.parquet.tmp",
+                "btcusdt_2026-12-24_00_part02.parquet",
+                "ethusdt_2026-12-23_23.parquet.tmp",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_part_is_locked_against_a_second_process() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("lock")?;
+        let first = StorageHandle::spawn(idle_config(&tmp.path))?;
+        assert!(first.try_record(sample(1)));
+        let open_part = tmp.path.join("btcusdt_2026-12-24_00.parquet.tmp");
+        let tel = Arc::clone(first.telemetry());
+        wait_until("ilk dosya açılmalı", || tel.active_file() != "NONE")?;
+
+        let second = StorageHandle::spawn(idle_config(&tmp.path))?;
+        assert_eq!(second.orphaned_tmp_files(), 0);
+        assert!(open_part.exists());
+        second.shutdown()?;
+        first.shutdown()?;
+        assert_eq!(row_count(&tmp.path.join("btcusdt_2026-12-24_00.parquet"))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unopenable_part_is_an_error_not_an_endless_search() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("unopenable")?;
+        let err = create_next_part(&tmp.path, "olmayan_klasor/btcusdt", "2026-12-24_00").err();
+        assert!(matches!(err, Some(StorageError::Io(e)) if e.kind() == ErrorKind::NotFound));
+        Ok(())
+    }
+
+    // /dev/full her yazımı ENOSPC ile, /dev/null ise fsync'i EINVAL ile reddeder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_footer_or_fsync_never_yields_a_parquet_name() -> Result<(), Box<dyn std::error::Error>> {
+        for device in ["/dev/full", "/dev/null"] {
+            let tmp = TempTestDir::new("seal_failure")?;
+            let tmp_path = tmp.path.join("x.parquet.tmp");
+            let final_path = tmp.path.join("x.parquet");
+            fs::write(&tmp_path, "yarim")?;
+
+            let schema = book_arrow_schema();
+            let mut buffer = ColumnarBatchBuffer::with_capacity(1);
+            buffer.push(&sample(1));
+            let file = File::options().write(true).open(device)?;
+            let mut writer = ActiveHourlyWriter {
+                hour_key: String::new(),
+                tmp_path: tmp_path.clone(),
+                final_path: final_path.clone(),
+                writer: ArrowWriter::try_new(BufWriter::new(file), Arc::clone(&schema), None)?,
+                rows: 0,
+                opened_at: Instant::now(),
+            };
+            writer.write_batch(&buffer.build_and_clear(&schema)?)?;
+
+            assert!(writer.close_and_seal().is_err(), "{device}");
+            assert!(tmp_path.exists(), "{device}");
+            assert!(!final_path.exists(), "{device}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dead_writer_is_reported_with_its_error() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempTestDir::new("dead_writer")?;
+        let dir = tmp.path.join("data");
+        let handle = StorageHandle::spawn(idle_config(&dir))?;
+        assert!(!handle.is_writer_dead());
+
+        // Klasörün yerini dosya alınca yazıcı ilk kayıtta hata verir.
+        fs::remove_dir(&dir)?;
+        fs::write(&dir, "")?;
+        assert!(handle.try_record(sample(1)));
+        wait_until("yazıcının ölümü görülmeli", || handle.is_writer_dead())?;
+        assert!(!handle.try_record(sample(2)));
+        assert_eq!(handle.telemetry().dropped_records(), 1);
+
+        let err = handle.shutdown().err().ok_or("shutdown hatayı bildirmeli")?;
+        assert!(err.to_string().starts_with("Disk G/Ç hatası: "), "{err}");
         Ok(())
     }
 }

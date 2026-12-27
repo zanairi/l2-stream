@@ -86,10 +86,12 @@ impl OrderBook {
         ask.price.checked_sub(bid.price)
     }
 
+    #[cfg(test)]
     pub fn bid_depth(&self) -> usize {
         self.bids.len()
     }
 
+    #[cfg(test)]
     pub fn ask_depth(&self) -> usize {
         self.asks.len()
     }
@@ -167,7 +169,6 @@ mod tests {
         let bad_packet = RawDepthUpdate {
             event_type: "depthUpdate".to_string(),
             event_time: 1,
-            transaction_time: 1,
             symbol: "BTCUSDT".to_string(),
             first_update_id: 1,
             final_update_id: 2,

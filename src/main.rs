@@ -71,13 +71,7 @@ fn format_signed_fixed(value: i128, decimals: u32) -> String {
 }
 
 fn clamp_i128_to_i64(value: i128) -> i64 {
-    if value > i128::from(i64::MAX) {
-        i64::MAX
-    } else if value < i128::from(i64::MIN) {
-        i64::MIN
-    } else {
-        value as i64
-    }
+    value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn now_unix_micros() -> i64 {
@@ -120,15 +114,23 @@ fn print_metrics_summary(
     ));
 }
 
-fn print_health_telemetry(
+/// `resync_epoch` sayımının başlangıcı (Unix ms); süreç yeniden başlayınca eski epoch'lar tekrarlanmaz.
+/// Oturumlar arası bekleme en az 1 saniye olduğundan sayaç duvar saatini geçemez.
+fn resync_epoch_base(started_at_us: i64) -> u64 {
+    u64::try_from(started_at_us / 1_000).unwrap_or(0)
+}
+
+fn health_line(
     started_at: Instant,
+    session_no: u64,
     resync_epoch: u64,
     processed_msgs: u64,
     telemetry: &StorageTelemetry,
     latency: &LatencyTracker,
-) {
+) -> String {
     let uptime_s = started_at.elapsed().as_secs();
     let written_rows = telemetry.written_rows();
+    let sealed_rows = telemetry.sealed_rows();
     let dropped_records = telemetry.dropped_records();
     let active_file = telemetry.active_file();
     let (p50, p95, p99) = match latency.stats() {
@@ -144,9 +146,9 @@ fn print_health_telemetry(
     } else {
         "[HEALTH]"
     };
-    log_out(format_args!(
-        "{tag} uptime_s={uptime_s} resync_epoch={resync_epoch} processed_msgs={processed_msgs} written_rows={written_rows} dropped_records={dropped_records} p50/p95/p99_us={p50}/{p95}/{p99} active_file={active_file}"
-    ));
+    format!(
+        "{tag} uptime_s={uptime_s} sessions={session_no} resync_epoch={resync_epoch} processed_msgs={processed_msgs} written_rows={written_rows} sealed_rows={sealed_rows} dropped_records={dropped_records} p50/p95/p99_us={p50}/{p95}/{p99} active_file={active_file}"
+    )
 }
 
 fn spawn_shutdown_listener() -> watch::Receiver<bool> {
@@ -247,6 +249,7 @@ async fn fetch_snapshot(client: reqwest::Client, url: String) -> Result<DepthSna
 enum SessionControl {
     Resync(SessionOutcome),
     Shutdown,
+    WriterDead,
 }
 
 struct SessionOutcome {
@@ -280,6 +283,7 @@ struct RuntimeContext<'a> {
     read_timeout: Duration,
     min_stable_sync: Duration,
     started_at: Instant,
+    session_no: u64,
     resync_epoch: u64,
     processed_msgs: &'a mut u64,
     storage: &'a StorageHandle,
@@ -375,13 +379,14 @@ async fn run_session(
                 });
             }
             _ = ctx.health_ticker.tick() => {
-                print_health_telemetry(
+                log_out(format_args!("{}", health_line(
                     ctx.started_at,
+                    ctx.session_no,
                     ctx.resync_epoch,
                     *ctx.processed_msgs,
                     ctx.storage.telemetry(),
                     latency,
-                );
+                )));
             }
             snap_res = async {
                 match snapshot_task.as_mut() {
@@ -432,6 +437,9 @@ async fn run_session(
             }
             _ = print_ticker.tick() => {
                 ctx.storage.try_tick();
+                if ctx.storage.is_writer_dead() {
+                    return SessionControl::WriterDead;
+                }
                 if matches!(syncer.state(), SyncState::Synced { .. }) {
                     print_metrics_summary(syncer, ofi, latency);
                 }
@@ -587,6 +595,48 @@ async fn run_session(
     }
 }
 
+enum WaitEnd {
+    Elapsed,
+    Shutdown,
+    WriterDead,
+}
+
+/// Yeniden bağlanmadan önce bekler. Yazıcı tick'i beklerken de sürer; yoksa uzun bir 418 yasağında
+/// açık dosya mühürlenmez ve ölen yazıcı fark edilmezdi.
+async fn wait_before_retry(
+    wait: Duration,
+    latency: &LatencyTracker,
+    ctx: &mut RuntimeContext<'_>,
+) -> WaitEnd {
+    let mut storage_ticker = tokio::time::interval(Duration::from_secs(1));
+    storage_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let retry_sleep = tokio::time::sleep(wait);
+    tokio::pin!(retry_sleep);
+
+    loop {
+        tokio::select! {
+            () = wait_for_shutdown(ctx.shutdown_rx) => return WaitEnd::Shutdown,
+            () = &mut retry_sleep => return WaitEnd::Elapsed,
+            _ = storage_ticker.tick() => {
+                ctx.storage.try_tick();
+                if ctx.storage.is_writer_dead() {
+                    return WaitEnd::WriterDead;
+                }
+            }
+            _ = ctx.health_ticker.tick() => {
+                log_out(format_args!("{}", health_line(
+                    ctx.started_at,
+                    ctx.session_no,
+                    ctx.resync_epoch,
+                    *ctx.processed_msgs,
+                    ctx.storage.telemetry(),
+                    latency,
+                )));
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     #[allow(deprecated)]
@@ -616,6 +666,13 @@ async fn main() {
         }
     };
 
+    if storage.orphaned_tmp_files() > 0 {
+        log_err(format_args!(
+            "[WARN] Önceki çalışmadan {} yarım .tmp dosyası kalmış (ani sonlanma); boş olanlar silindi, diğerleri .corrupt olarak ayrıldı.",
+            storage.orphaned_tmp_files()
+        ));
+    }
+
     let started_at = Instant::now();
     let mut shutdown_rx = spawn_shutdown_listener();
     let mut health_ticker = tokio::time::interval(Duration::from_secs(HEALTH_LOG_INTERVAL_SECS));
@@ -627,18 +684,19 @@ async fn main() {
     let mut ofi = OfiTracker::new();
     let mut latency = LatencyTracker::with_default_window();
     let mut backoff_secs: u64 = 1;
-    let mut resync_epoch: u64 = 0;
+    let epoch_base = resync_epoch_base(now_unix_micros());
+    let mut session_no: u64 = 0;
     let mut processed_msgs: u64 = 0;
 
     log_out(format_args!(
         "Canlı L2 Emir Defteri & Parquet Kayıt Motoru başlatılıyor (Kayıt dizini: {data_dir} | Durdurmak için Ctrl+C / SIGTERM)...\n"
     ));
 
-    loop {
+    let writer_dead = loop {
         if *shutdown_rx.borrow() {
-            break;
+            break false;
         }
-        resync_epoch = resync_epoch.saturating_add(1);
+        session_no = session_no.saturating_add(1);
 
         let mut ctx = RuntimeContext {
             ws_url: WS_URL,
@@ -646,7 +704,8 @@ async fn main() {
             read_timeout: Duration::from_secs(WS_READ_TIMEOUT_SECS),
             min_stable_sync: Duration::from_secs(MIN_STABLE_SYNC_SECS),
             started_at,
-            resync_epoch,
+            session_no,
+            resync_epoch: epoch_base.saturating_add(session_no),
             processed_msgs: &mut processed_msgs,
             storage: &storage,
             health_ticker: &mut health_ticker,
@@ -655,7 +714,8 @@ async fn main() {
 
         let outcome = match run_session(&http_client, &mut syncer, &mut ofi, &mut latency, &mut ctx).await {
             SessionControl::Resync(outcome) => outcome,
-            SessionControl::Shutdown => break,
+            SessionControl::Shutdown => break false,
+            SessionControl::WriterDead => break true,
         };
 
         let (wait_secs, next_backoff_secs) = plan_backoff(backoff_secs, &outcome);
@@ -664,44 +724,36 @@ async fn main() {
             outcome.reason, wait_secs
         ));
 
-        let retry_sleep = tokio::time::sleep(Duration::from_secs(wait_secs));
-        tokio::pin!(retry_sleep);
-        let should_exit = loop {
-            tokio::select! {
-                () = wait_for_shutdown(&mut shutdown_rx) => break true,
-                () = &mut retry_sleep => break false,
-                _ = health_ticker.tick() => {
-                    print_health_telemetry(
-                        started_at,
-                        resync_epoch,
-                        processed_msgs,
-                        storage.telemetry(),
-                        &latency,
-                    );
-                }
-            }
-        };
-        if should_exit {
-            break;
+        match wait_before_retry(Duration::from_secs(wait_secs), &latency, &mut ctx).await {
+            WaitEnd::Elapsed => {}
+            WaitEnd::Shutdown => break false,
+            WaitEnd::WriterDead => break true,
         }
 
         backoff_secs = next_backoff_secs;
+    };
+
+    if writer_dead {
+        log_err(format_args!(
+            "[FATAL] Parquet yazıcısı durdu; kayıt yapmadan çalışmamak için süreç kapatılıyor."
+        ));
     }
 
     let final_telemetry = std::sync::Arc::clone(storage.telemetry());
     log_out(format_args!("[SHUTDOWN] Kanal kapatılıyor, kalan kayıtlar Parquet dosyasına mühürleniyor..."));
     if let Err(e) = storage.shutdown() {
-        log_err(format_args!("[ERROR] Parquet kapanış mühürleme hatası: {e}"));
+        log_err(format_args!("[ERROR] Parquet yazıcısı hatayla sonlandı: {e}"));
         std::process::exit(1);
     }
 
-    print_health_telemetry(
+    log_out(format_args!("{}", health_line(
         started_at,
-        resync_epoch,
+        session_no,
+        epoch_base.saturating_add(session_no),
         processed_msgs,
         &final_telemetry,
         &latency,
-    );
+    )));
     log_out(format_args!("[SHUTDOWN] Tüm veriler mühürlendi. Temiz çıkış (kod=0)."));
 }
 
@@ -782,6 +834,50 @@ mod tests {
         assert!(is_stable_sync(Some(since), at(MIN_STABLE_SYNC_SECS), min));
         // Son paket senkronizasyondan önce geldiyse süre sıfırdır.
         assert!(!is_stable_sync(at(100), Some(since), min));
+    }
+
+    #[test]
+    fn epoch_base_is_unix_milliseconds() {
+        assert_eq!(resync_epoch_base(1_798_070_400_123_456), 1_798_070_400_123);
+        assert_eq!(resync_epoch_base(-1_000), 0);
+    }
+
+    #[test]
+    fn wide_ofi_saturates_instead_of_wrapping() {
+        assert_eq!(clamp_i128_to_i64(-42), -42);
+        assert_eq!(clamp_i128_to_i64(i128::from(i64::MAX) + 1), i64::MAX);
+        assert_eq!(clamp_i128_to_i64(i128::from(i64::MIN) - 1), i64::MIN);
+    }
+
+    #[test]
+    fn local_timestamp_is_unix_microseconds() -> Result<(), std::time::SystemTimeError> {
+        let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+        let now = u128::try_from(now_unix_micros()).unwrap_or(0);
+        let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
+        assert!((before..=after).contains(&now), "{before} <= {now} <= {after}");
+        Ok(())
+    }
+
+    #[test]
+    fn health_line_raises_alert_only_when_records_are_dropped() -> Result<(), storage::StorageError> {
+        let data_dir = std::env::temp_dir().join(format!("l2_stream_health_{}", std::process::id()));
+        let storage = StorageHandle::spawn(StorageConfig::with_data_dir(&data_dir))?;
+        let telemetry = std::sync::Arc::clone(storage.telemetry());
+        storage.shutdown()?;
+        std::fs::remove_dir(&data_dir)?;
+        let mut latency = LatencyTracker::with_default_window();
+        latency.record(7);
+
+        let healthy = health_line(Instant::now(), 2, 1_002, 30, &telemetry, &latency);
+        assert_eq!(
+            healthy,
+            "[HEALTH] uptime_s=0 sessions=2 resync_epoch=1002 processed_msgs=30 written_rows=0 sealed_rows=0 dropped_records=0 p50/p95/p99_us=7/7/7 active_file=NONE"
+        );
+        telemetry.count_dropped();
+        let alert = health_line(Instant::now(), 2, 1_002, 30, &telemetry, &latency);
+        assert!(alert.starts_with("[HEALTH][ALERT:DROPPED_RECORDS] uptime_s="), "{alert}");
+        assert!(alert.contains(" dropped_records=1 "), "{alert}");
+        Ok(())
     }
 
     #[test]

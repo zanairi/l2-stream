@@ -435,7 +435,6 @@ mod tests {
         RawDepthUpdate {
             event_type: "depthUpdate".to_string(),
             event_time: 1,
-            transaction_time: 1,
             symbol: "BTCUSDT".to_string(),
             first_update_id: first_u,
             final_update_id: final_u,

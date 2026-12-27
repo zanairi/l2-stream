@@ -33,7 +33,7 @@ struct Engine {
     health_ticker: Interval,
     shutdown_rx: watch::Receiver<bool>,
     // Düşürülürse wait_for_shutdown kapanış sinyali almış gibi döner.
-    _shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<bool>,
     read_timeout: Duration,
     min_stable_sync: Duration,
     data_dir: PathBuf,
@@ -41,6 +41,10 @@ struct Engine {
 
 impl Engine {
     fn new() -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_part_max_age(storage::DEFAULT_PART_MAX_AGE)
+    }
+
+    fn with_part_max_age(part_max_age: Duration) -> Result<Self, Box<dyn Error + Send + Sync>> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let data_dir = std::env::temp_dir().join(format!(
@@ -48,7 +52,9 @@ impl Engine {
             std::process::id(),
             ENGINE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let storage = StorageHandle::spawn(StorageConfig::with_data_dir(&data_dir))?;
+        let mut storage_config = StorageConfig::with_data_dir(&data_dir);
+        storage_config.part_max_age = part_max_age;
+        let storage = StorageHandle::spawn(storage_config)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Ok(Self {
             client: reqwest::Client::builder().no_proxy().build()?,
@@ -59,18 +65,18 @@ impl Engine {
             storage: Some(storage),
             health_ticker: tokio::time::interval(Duration::from_secs(3_600)),
             shutdown_rx,
-            _shutdown_tx: shutdown_tx,
+            shutdown_tx,
             read_timeout: RELAXED_READ_TIMEOUT,
             min_stable_sync: Duration::from_secs(MIN_STABLE_SYNC_SECS),
             data_dir,
         })
     }
 
-    async fn run(
+    async fn run_control(
         &mut self,
         ws_url: &str,
         snapshot_url: &str,
-    ) -> Result<SessionOutcome, Box<dyn Error + Send + Sync>> {
+    ) -> Result<SessionControl, Box<dyn Error + Send + Sync>> {
         let storage = self.storage.as_ref().ok_or("storage kapalı")?;
         let mut ctx = RuntimeContext {
             ws_url,
@@ -78,6 +84,7 @@ impl Engine {
             read_timeout: self.read_timeout,
             min_stable_sync: self.min_stable_sync,
             started_at: Instant::now(),
+            session_no: 1,
             resync_epoch: 1,
             processed_msgs: &mut self.processed_msgs,
             storage,
@@ -91,11 +98,40 @@ impl Engine {
             &mut self.latency,
             &mut ctx,
         );
-        match timeout(HARD_LIMIT, session).await {
-            Ok(SessionControl::Resync(outcome)) => Ok(outcome),
-            Ok(SessionControl::Shutdown) => Err("beklenmeyen Shutdown".into()),
-            Err(_) => Err("oturum sonlanmadı (watchdog çalışmıyor olabilir)".into()),
+        timeout(HARD_LIMIT, session)
+            .await
+            .map_err(|_| "oturum sonlanmadı (watchdog çalışmıyor olabilir)".into())
+    }
+
+    async fn run(
+        &mut self,
+        ws_url: &str,
+        snapshot_url: &str,
+    ) -> Result<SessionOutcome, Box<dyn Error + Send + Sync>> {
+        match self.run_control(ws_url, snapshot_url).await? {
+            SessionControl::Resync(outcome) => Ok(outcome),
+            SessionControl::Shutdown => Err("beklenmeyen Shutdown".into()),
+            SessionControl::WriterDead => Err("beklenmeyen WriterDead".into()),
         }
+    }
+
+    async fn wait(&mut self, wait: Duration) -> Result<WaitEnd, Box<dyn Error + Send + Sync>> {
+        let mut ctx = RuntimeContext {
+            ws_url: "",
+            snapshot_url: "",
+            read_timeout: self.read_timeout,
+            min_stable_sync: self.min_stable_sync,
+            started_at: Instant::now(),
+            session_no: 1,
+            resync_epoch: 1,
+            processed_msgs: &mut self.processed_msgs,
+            storage: self.storage.as_ref().ok_or("storage kapalı")?,
+            health_ticker: &mut self.health_ticker,
+            shutdown_rx: &mut self.shutdown_rx,
+        };
+        timeout(HARD_LIMIT, wait_before_retry(wait, &self.latency, &mut ctx))
+            .await
+            .map_err(|_| "bekleme sonlanmadı".into())
     }
 }
 
@@ -105,6 +141,7 @@ impl Drop for Engine {
             let _ = storage.shutdown();
         }
         let _ = std::fs::remove_dir_all(&self.data_dir);
+        let _ = std::fs::remove_file(&self.data_dir);
     }
 }
 
@@ -278,21 +315,26 @@ async fn sustained_depth_flow_marks_session_stable() -> TestResult {
 
 #[tokio::test]
 async fn rest_ban_propagates_full_retry_after() -> TestResult {
-    let (ws_listener, ws_url) = bind("ws").await?;
-    let (rest_listener, rest_url) = bind("http").await?;
-    let served = spawn_http(
-        rest_listener,
-        http_response("418 I'm a teapot", "Retry-After: 259200\r\n", "{}"),
-    );
-    tokio::spawn(async move {
-        let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
-        while let Some(Ok(_)) = ws.next().await {}
-        TestResult::Ok(())
-    });
+    for (status, expected_wait, expected_reason) in [
+        ("418 I'm a teapot", 259_200, "HTTP 418 IP geçici yasağı (bekleme=259200s)"),
+        ("429 Too Many Requests", MAX_429_WAIT_SECS, "HTTP 429 Rate Limit aşıldı (bekleme=300s)"),
+    ] {
+        let (ws_listener, ws_url) = bind("ws").await?;
+        let (rest_listener, rest_url) = bind("http").await?;
+        let served = spawn_http(
+            rest_listener,
+            http_response(status, "Retry-After: 259200\r\n", "{}"),
+        );
+        tokio::spawn(async move {
+            let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
+            while let Some(Ok(_)) = ws.next().await {}
+            TestResult::Ok(())
+        });
 
-    let outcome = Engine::new()?.run(&ws_url, &rest_url).await?;
-    assert!(outcome.reason.contains("418"), "{}", outcome.reason);
-    assert_eq!(outcome.retry_after_secs, Some(259_200));
+        let outcome = Engine::new()?.run(&ws_url, &rest_url).await?;
+        assert!(outcome.reason.contains(expected_reason), "{}", outcome.reason);
+        assert_eq!(outcome.retry_after_secs, Some(expected_wait));
+    }
     Ok(())
 }
 
@@ -334,5 +376,115 @@ async fn broken_stream_data_ends_session() -> TestResult {
         assert!(outcome.reason.contains(expected_reason), "{}", outcome.reason);
         assert!(!outcome.stable_sync);
     }
+    Ok(())
+}
+
+/// Snapshot'ı verip `packets` canlı paket yollar, sonra bağlantıyı açık tutar.
+async fn spawn_live_exchange(packets: u64) -> Result<(String, String), std::io::Error> {
+    let (ws_listener, ws_url) = bind("ws").await?;
+    let (rest_listener, rest_url) = bind("http").await?;
+    let served = spawn_http(rest_listener, snapshot(SNAPSHOT_ID, "45000.00", "45000.10"));
+    tokio::spawn(async move {
+        let mut ws = accept_and_prime(&ws_listener, &served, "45000.00", "45000.10").await?;
+        for n in 2..2 + packets {
+            ws.send(delta(n, "45000.00", "45000.10", "1.000")).await?;
+        }
+        while let Some(Ok(_)) = ws.next().await {}
+        TestResult::Ok(())
+    });
+    Ok((ws_url, rest_url))
+}
+
+fn shutdown_after(engine: &Engine, delay: Duration) {
+    let tx = engine.shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx.send(true);
+    });
+}
+
+#[tokio::test]
+async fn shutdown_signal_ends_synced_session_and_seals_every_row() -> TestResult {
+    let (ws_url, rest_url) = spawn_live_exchange(4).await?;
+    let mut engine = Engine::new()?;
+    shutdown_after(&engine, Duration::from_millis(800));
+    let control = engine.run_control(&ws_url, &rest_url).await?;
+    assert!(matches!(control, SessionControl::Shutdown));
+    assert!(matches!(engine.syncer.state(), SyncState::Synced { .. }));
+
+    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    let telemetry = Arc::clone(storage.telemetry());
+    storage.shutdown()?;
+    assert!(telemetry.sealed_rows() > 0);
+    assert_eq!(telemetry.sealed_rows(), engine.latency.total_recorded());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_signal_interrupts_pending_snapshot() -> TestResult {
+    let (ws_listener, ws_url) = bind("ws").await?;
+    // Bağlantı kabul edilir (listen kuyruğu) ama hiç yanıt verilmez.
+    let (_silent_rest, rest_url) = bind("http").await?;
+    tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await?;
+        let mut ws = accept_async(stream).await?;
+        ws.send(delta(0, "45000.00", "45000.10", "1.000")).await?;
+        ws.send(delta(1, "45000.00", "45000.10", "1.000")).await?;
+        while let Some(Ok(_)) = ws.next().await {}
+        TestResult::Ok(())
+    });
+    let mut engine = Engine::new()?;
+    shutdown_after(&engine, Duration::from_millis(400));
+    let control = engine.run_control(&ws_url, &rest_url).await?;
+    assert!(matches!(control, SessionControl::Shutdown));
+    assert_eq!(engine.processed_msgs, 2);
+    assert_eq!(*engine.syncer.state(), SyncState::Buffering);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_wait_elapses_or_yields_to_shutdown() -> TestResult {
+    let mut engine = Engine::new()?;
+    let started = Instant::now();
+    assert!(matches!(engine.wait(Duration::from_millis(150)).await?, WaitEnd::Elapsed));
+    assert!(started.elapsed() >= Duration::from_millis(150));
+
+    // Üç günlük 418 beklemesi: sinyal gelmese HARD_LIMIT'e takılırdı.
+    shutdown_after(&engine, Duration::from_millis(100));
+    let ban = Duration::from_secs(MAX_418_WAIT_SECS);
+    assert!(matches!(engine.wait(ban).await?, WaitEnd::Shutdown));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_part_is_sealed_while_waiting_to_reconnect() -> TestResult {
+    let (ws_url, rest_url) = spawn_live_exchange(3).await?;
+    // Parça oturum sırasında değil, ancak bekleme sırasında dolsun.
+    let mut engine = Engine::with_part_max_age(Duration::from_millis(1_500))?;
+    engine.read_timeout = SHORT_READ_TIMEOUT;
+    engine.run(&ws_url, &rest_url).await?;
+    let telemetry = Arc::clone(engine.storage.as_ref().ok_or("storage kapalı")?.telemetry());
+    assert_eq!(telemetry.sealed_rows(), 0);
+
+    assert!(matches!(engine.wait(Duration::from_millis(3_500)).await?, WaitEnd::Elapsed));
+    assert!(telemetry.sealed_rows() > 0);
+    assert!(telemetry.active_file().ends_with(".parquet"), "{}", telemetry.active_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dead_writer_ends_session_and_retry_wait() -> TestResult {
+    let (ws_url, rest_url) = spawn_live_exchange(3).await?;
+    let mut engine = Engine::new()?;
+    // Klasörün yerini dosya alınca yazıcı ilk kayıtta hata verir.
+    std::fs::remove_dir(&engine.data_dir)?;
+    std::fs::write(&engine.data_dir, "")?;
+
+    let control = engine.run_control(&ws_url, &rest_url).await?;
+    assert!(matches!(control, SessionControl::WriterDead));
+    let ban = Duration::from_secs(MAX_418_WAIT_SECS);
+    assert!(matches!(engine.wait(ban).await?, WaitEnd::WriterDead));
+    let storage = engine.storage.take().ok_or("storage kapalı")?;
+    assert!(storage.shutdown().is_err());
     Ok(())
 }

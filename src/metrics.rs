@@ -129,6 +129,7 @@ impl LatencyTracker {
         self.total_recorded = self.total_recorded.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -172,29 +173,29 @@ mod tests {
         let mut book = OrderBook::new();
         assert_eq!(depth_imbalance(&book, 5), None);
 
-        book.update_bid(100_00, 500);
+        book.update_bid(10_000, 500);
         assert_eq!(depth_imbalance(&book, 5), Some(1.0));
 
-        book.update_ask(101_00, 500);
+        book.update_ask(10_100, 500);
         assert_eq!(depth_imbalance(&book, 5), Some(0.0));
 
-        book.update_bid(100_00, 0);
+        book.update_bid(10_000, 0);
         assert_eq!(depth_imbalance(&book, 5), Some(-1.0));
 
         let mut small_book = OrderBook::new();
-        small_book.update_bid(100_00, 100);
-        small_book.update_bid(100_10, 200);
-        small_book.update_ask(100_20, 100);
+        small_book.update_bid(10_000, 100);
+        small_book.update_bid(10_010, 200);
+        small_book.update_ask(10_020, 100);
         assert_eq!(depth_imbalance(&small_book, 5), Some(0.5));
 
         let mut deep_book = OrderBook::new();
-        deep_book.update_bid(1_00, 999_999);
-        deep_book.update_bid(100_10, 100);
-        deep_book.update_bid(100_20, 100);
-        deep_book.update_bid(100_30, 100);
-        deep_book.update_bid(100_40, 100);
-        deep_book.update_bid(100_50, 100);
-        deep_book.update_ask(100_60, 500);
+        deep_book.update_bid(100, 999_999);
+        deep_book.update_bid(10_010, 100);
+        deep_book.update_bid(10_020, 100);
+        deep_book.update_bid(10_030, 100);
+        deep_book.update_bid(10_040, 100);
+        deep_book.update_bid(10_050, 100);
+        deep_book.update_ask(10_060, 500);
         assert_eq!(depth_imbalance(&deep_book, 5), Some(0.0));
     }
 
